@@ -9,7 +9,7 @@
  * Pour changer une liste (catégories de sorties, modes de paiement…), c'est ici.
  */
 
-var PH_VERSION = '1.2';
+var PH_VERSION = '1.3';
 
 /* ------------------------------------------------------------------ */
 /* Rôles et droits                                                     */
@@ -59,7 +59,7 @@ var PH_SESSIONS_CAISSE = ['Matin', 'Soir'];
 
 // Colonnes d'encaissement d'une caisse (dans l'ordre d'affichage) et le compte qu'elles alimentent
 var PH_ENCAISSEMENTS = [
-  { cle: 'especes',     nom: 'Espèces',        compte: 'caisse' },
+  { cle: 'especes',     nom: 'Versement (espèces)', compte: 'caisse' },
   { cle: 'orangeMoney', nom: 'Orange Money',   compte: 'om' },
   { cle: 'mtnMomo',     nom: 'MTN MoMo',       compte: 'momo' },
   { cle: 'cheque',      nom: 'Chèques',        compte: 'banque' },
@@ -118,9 +118,12 @@ var PH_TABLES = {
   Utilisateurs: ['id', 'nom', 'role', 'pinHash', 'pinAChanger', 'actif', 'essais', 'bloqueJusqua', 'creeLe'],
   Sessions:     ['jeton', 'userId', 'expire'],
   Recettes:     ['id', 'date', 'session', 'especes', 'orangeMoney', 'mtnMomo', 'carte', 'cheque', 'assurance', 'credit',
-                 'total', 'logiciel', 'ecart', 'observation', 'saisiParId', 'saisiPar', 'saisiLe', 'modifiePar', 'modifieLe'],
+                 'total', 'logiciel', 'ecart', 'observation', 'saisiParId', 'saisiPar', 'saisiLe', 'modifiePar', 'modifieLe',
+                 // sorties payées par la caissière avec l'argent de SA caisse : elles font partie de ce qu'elle a vendu
+                 'sortiesCaisse', 'logicielPar'],
   Mouvements:   ['id', 'date', 'sens', 'categorie', 'fournisseurId', 'fournisseur', 'reference', 'libelle', 'montant', 'mode',
-                 'saisiParId', 'saisiPar', 'saisiLe', 'modifiePar', 'modifieLe', 'compte', 'rapproche', 'rapprocheLe'],
+                 'saisiParId', 'saisiPar', 'saisiLe', 'modifiePar', 'modifieLe', 'compte', 'rapproche', 'rapprocheLe',
+                 'session'], // pour une sortie de la caisse d'une caissière : caisse du matin ou du soir
   // argent qui passe d'un compte à un autre (versements, retraits Orange Money, dépôts en banque…)
   Transferts:   ['id', 'date', 'de', 'vers', 'montant', 'frais', 'montantRecu', 'ecart', 'reference', 'note', 'statut',
                  'saisiParId', 'saisiPar', 'saisiLe', 'confirmePar', 'confirmeLe', 'rapproche', 'rapprocheLe'],
@@ -134,7 +137,7 @@ var PH_TABLES = {
 };
 // Colonnes qui contiennent des nombres (les autres sont du texte)
 var PH_NUMERIQUES = ['especes', 'orangeMoney', 'mtnMomo', 'carte', 'cheque', 'assurance', 'credit', 'total', 'logiciel',
-  'ecart', 'montant', 'essais', 'frais', 'montantRecu', 'calcule'];
+  'ecart', 'montant', 'essais', 'frais', 'montantRecu', 'calcule', 'sortiesCaisse'];
 
 var PH_PROFILS_DEPART = [
   ['Gérant(e)', 'admin'],
@@ -360,6 +363,7 @@ function creerPharmacie(store, outils) {
       res.recettes = res.recettes.map(function (r) {
         return r.saisiParId === u.id ? r : { id: r.id, date: r.date, session: r.session, saisiPar: r.saisiPar, masque: true };
       });
+      res.sortiesCaisse = store.lire('Mouvements').filter(function (m) { return m.date === d && m.saisiParId === u.id && estSortieCaisse(m); });
       return res;
     }
     var mouvements = store.lire('Mouvements').filter(function (m) { return m.date === d; }).map(function (m) {
@@ -368,6 +372,7 @@ function creerPharmacie(store, outils) {
       return m;
     });
     res.mouvements = mouvements;
+    res.sortiesCaisse = mouvements.filter(estSortieCaisse);
     res.totaux = totaux(recettes, mouvements);
     return res;
   };
@@ -388,7 +393,10 @@ function creerPharmacie(store, outils) {
       t.parSession[r.session] = (t.parSession[r.session] || 0) + Number(r.total || 0);
       PH_ENCAISSEMENTS.forEach(function (e) { t.parMode[e.cle] += Number(r[e.cle] || 0); });
     });
-    t.especesRecettes = t.parMode.especes;
+    t.parMode.sortiesCaisse = 0;
+    recettes.forEach(function (r) { t.parMode.sortiesCaisse += Number(r.sortiesCaisse || 0); });
+    // l'argent des sorties de caisse est bien passé par le tiroir (puis il en est ressorti)
+    t.especesRecettes = t.parMode.especes + t.parMode.sortiesCaisse;
     var nonCharges = PH_CATEGORIES_SORTIE.filter(function (c) { return c.charge === false; }).map(function (c) { return c.nom; });
     (mouvements || []).forEach(function (m) {
       var v = Number(m.montant || 0);
@@ -415,19 +423,32 @@ function creerPharmacie(store, outils) {
     var s = txt(r.session, 10);
     if (PH_SESSIONS_CAISSE.indexOf(s) === -1) erreur('Choisissez la caisse du matin ou du soir.');
     var ligne = { date: d, session: s, observation: txt(r.observation, 500) };
-    var total = 0;
-    PH_ENCAISSEMENTS.forEach(function (e) { ligne[e.cle] = montant(r[e.cle], e.nom); total += ligne[e.cle]; });
-    if (total <= 0) erreur('Saisissez au moins un montant.');
-    ligne.total = total;
-    ligne.logiciel = r.logiciel === '' || r.logiciel == null ? '' : montant(r.logiciel, 'logiciel');
-    ligne.ecart = ligne.logiciel === '' ? '' : total - ligne.logiciel;
-
+    var base = 0;
+    PH_ENCAISSEMENTS.forEach(function (e) { ligne[e.cle] = montant(r[e.cle], e.nom); base += ligne[e.cle]; });
+    var ex = null;
     if (r.id) {
-      var ex = store.lire('Recettes').filter(function (x) { return x.id === r.id; })[0];
+      ex = store.lire('Recettes').filter(function (x) { return x.id === r.id; })[0];
       if (!ex) erreur('Caisse introuvable.');
       if (!modifiable(u, ex, aujourdhui)) erreur('Cette caisse ne peut plus être modifiée. Demandez au gérant.');
+    }
+    var proprietaire = ex ? ex.saisiParId : u.id;
+    ligne.sortiesCaisse = totalSortiesCaisse(d, s, proprietaire);
+    var total = base + ligne.sortiesCaisse;
+    if (total <= 0) erreur('Saisissez au moins un montant.');
+    ligne.total = total;
+    // le chiffre du logiciel est saisi par la caissière principale (ou la gérante), pas par la caissière
+    if (peut(u, 'tresorerie')) {
+      ligne.logiciel = r.logiciel === '' || r.logiciel == null ? '' : montant(r.logiciel, 'logiciel');
+      if (!ex || String(ex.logiciel) !== String(ligne.logiciel)) ligne.logicielPar = ligne.logiciel === '' ? '' : u.nom;
+    } else {
+      ligne.logiciel = ex ? ex.logiciel : '';
+    }
+    ligne.ecart = ligne.logiciel === '' || ligne.logiciel == null ? '' : total - Number(ligne.logiciel);
+
+    if (ex) {
       ligne.modifiePar = u.nom; ligne.modifieLe = outils.maintenant();
       store.maj('Recettes', 'id', ex.id, ligne);
+      if (ex.date !== d || ex.session !== s) recalculerCaisses(ex.date, ex.session, ex.saisiParId);
       journaliser(u, 'Caisse modifiée', ex.date + ' ' + ex.session + ' : ' + ex.total + ' → ' + total);
       return { id: ex.id };
     }
@@ -435,9 +456,45 @@ function creerPharmacie(store, outils) {
     ligne.saisiParId = u.id; ligne.saisiPar = u.nom; ligne.saisiLe = outils.maintenant();
     ligne.modifiePar = ''; ligne.modifieLe = '';
     store.ajouter('Recettes', ligne);
-    journaliser(u, 'Caisse saisie', d + ' ' + s + ' : ' + total);
+    journaliser(u, 'Caisse saisie', d + ' ' + s + ' : ' + total + (ligne.sortiesCaisse ? ' (dont sorties ' + ligne.sortiesCaisse + ')' : ''));
     return { id: ligne.id };
   };
+
+  /** Le chiffre du logiciel, saisi après coup par la caissière principale (ou la gérante) sur la caisse d'une caissière. */
+  api.chiffreLogiciel = function (jeton, rid, valeur) {
+    var u = session(jeton);
+    exiger(u, 'tresorerie');
+    var ex = store.lire('Recettes').filter(function (x) { return x.id === rid; })[0];
+    if (!ex) erreur('Caisse introuvable.');
+    var lg = valeur === '' || valeur == null ? '' : montant(valeur, 'logiciel');
+    var ecart = lg === '' ? '' : Number(ex.total || 0) - lg;
+    store.maj('Recettes', 'id', ex.id, { logiciel: lg, ecart: ecart, logicielPar: lg === '' ? '' : u.nom });
+    journaliser(u, 'Chiffre du logiciel', ex.date + ' ' + ex.session + ' (' + ex.saisiPar + ') : ' + (lg === '' ? 'effacé' : lg + ', écart ' + ecart));
+    return { logiciel: lg, ecart: ecart };
+  };
+
+  /* Sorties payées par une caissière avec l'argent de sa caisse (matin ou soir) */
+  function estSortieCaisse(m) { return m.sens !== 'Entrée' && compteMouvement(m) === 'caisse' && !!m.session; }
+  function totalSortiesCaisse(d, s, uid) {
+    return store.lire('Mouvements').filter(function (m) {
+      return m.date === d && m.session === s && m.saisiParId === uid && estSortieCaisse(m);
+    }).reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
+  }
+  /** Remet à jour le total (et l'écart) des caisses touchées quand une sortie de caisse change. */
+  function recalculerCaisses(d, s, uid) {
+    if (!d || !s || !uid) return;
+    var deja = false;
+    store.lire('Recettes').forEach(function (r) {
+      if (r.date !== d || r.session !== s || r.saisiParId !== uid) return;
+      var so = deja ? 0 : totalSortiesCaisse(d, s, uid); // si deux caisses pour la même séance : sorties comptées une fois
+      deja = true;
+      var base = 0;
+      PH_ENCAISSEMENTS.forEach(function (e) { base += Number(r[e.cle] || 0); });
+      var total = base + so;
+      store.maj('Recettes', 'id', r.id, { sortiesCaisse: so, total: total,
+        ecart: r.logiciel === '' || r.logiciel == null ? '' : total - Number(r.logiciel) });
+    });
+  }
 
   api.supprimerRecette = function (jeton, rid) {
     var u = session(jeton);
@@ -470,6 +527,11 @@ function creerPharmacie(store, outils) {
     ligne.compte = m.compte;
     ligne.mode = compteDef(m.compte).mode;
     if (m.compte === 'banque') ligne.mode = m.mode === 'Virement' ? 'Virement' : 'Chèque';
+    ligne.session = '';
+    if (sens === 'Sortie' && m.compte === 'caisse') {
+      ligne.session = txt(m.session, 10);
+      if (PH_SESSIONS_CAISSE.indexOf(ligne.session) === -1) erreur('Indiquez de quelle caisse sort l\'argent : matin ou soir.');
+    }
     if (cat.fournisseur) {
       var f = store.lire('Fournisseurs').filter(function (x) { return x.id === m.fournisseurId; })[0];
       if (!f) erreur('Choisissez le fournisseur.');
@@ -484,6 +546,8 @@ function creerPharmacie(store, outils) {
       if (oui(ex.rapproche) && (ex.montant !== ligne.montant || ex.compte !== ligne.compte)) erreur('Cette opération est déjà pointée sur le relevé bancaire : dépointez-la d\'abord.');
       ligne.modifiePar = u.nom; ligne.modifieLe = outils.maintenant();
       store.maj('Mouvements', 'id', ex.id, ligne);
+      recalculerCaisses(ex.date, ex.session, ex.saisiParId);
+      recalculerCaisses(ligne.date, ligne.session, ex.saisiParId);
       journaliser(u, sens + ' modifiée', ex.date + ' ' + ex.categorie + ' : ' + ex.montant + ' → ' + ligne.montant);
       return { id: ex.id };
     }
@@ -491,6 +555,7 @@ function creerPharmacie(store, outils) {
     ligne.saisiParId = u.id; ligne.saisiPar = u.nom; ligne.saisiLe = outils.maintenant();
     ligne.modifiePar = ''; ligne.modifieLe = ''; ligne.rapproche = ''; ligne.rapprocheLe = '';
     store.ajouter('Mouvements', ligne);
+    recalculerCaisses(ligne.date, ligne.session, u.id);
     journaliser(u, sens + ' saisie', d + ' ' + cat.nom + (ligne.fournisseur ? ' / ' + ligne.fournisseur : '') + ' : ' + ligne.montant);
     return { id: ligne.id };
   };
@@ -504,6 +569,7 @@ function creerPharmacie(store, outils) {
     if (!supprimable(u, ex, outils.aujourdhui())) erreur("Vous n'avez pas le droit de supprimer cette opération.");
     if (oui(ex.rapproche)) erreur('Cette opération est pointée sur le relevé bancaire : dépointez-la d\'abord.');
     store.suppr('Mouvements', 'id', mid);
+    recalculerCaisses(ex.date, ex.session, ex.saisiParId);
     journaliser(u, ex.sens + ' supprimée', ex.date + ' ' + ex.categorie + (ex.fournisseur ? ' / ' + ex.fournisseur : '') + ' : ' + ex.montant);
     return true;
   };
@@ -688,6 +754,7 @@ function creerPharmacie(store, outils) {
     }
     store.lire('Recettes').forEach(function (r) {
       PH_ENCAISSEMENTS.forEach(function (e) { if (e.compte) ajouter(e.compte, r.date, Number(r[e.cle] || 0)); });
+      ajouter('caisse', r.date, Number(r.sortiesCaisse || 0));
     });
     store.lire('Mouvements').forEach(function (m) {
       ajouter(compteMouvement(m), m.date, (m.sens === 'Entrée' ? 1 : -1) * Number(m.montant || 0));
@@ -993,7 +1060,7 @@ function creerPharmacie(store, outils) {
 }
 
 // Liste des fonctions que la page a le droit d'appeler
-var PH_FONCTIONS = ['profils', 'connexion', 'deconnexion', 'changerPin', 'charger', 'journee', 'enregistrerRecette',
+var PH_FONCTIONS = ['profils', 'connexion', 'deconnexion', 'changerPin', 'charger', 'journee', 'enregistrerRecette', 'chiffreLogiciel',
   'supprimerRecette', 'enregistrerMouvement', 'supprimerMouvement', 'enregistrerFournisseur', 'importerFournisseurs',
   'nouvelleDemande', 'repondreRemplacement', 'traiterDemande', 'annulerDemande', 'historiqueDemandes', 'bilan',
   'equipe', 'enregistrerUtilisateur', 'reinitialiserPin', 'renommerPharmacie', 'journal',
