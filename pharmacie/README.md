@@ -26,7 +26,23 @@ Le gérant les renomme dans **Plus › Équipe et accès** (et peut en ajouter).
 - Code de départ : **0000**. À la première connexion, l'application oblige à choisir un code personnel.
 - **Le gérant doit se connecter en premier** pour choisir son propre code.
 - Code oublié : le gérant le remet à 0000 (Plus › Équipe › le profil › Réinitialiser).
-- 5 codes faux de suite : le profil est bloqué 5 minutes.
+- 5 codes faux de suite : profil bloqué **5 minutes** ; encore 5 : **1 heure** ; encore 5 : **bloqué** jusqu'à ce que
+  la gérante réinitialise le code (Plus › Équipe › le profil). La gérante elle-même n'est jamais bloquée plus d'1 heure.
+
+### Profils protégés : gérante et caissière principale
+
+- **Code à 6 chiffres** (demandé automatiquement à la prochaine connexion).
+- **Téléphones autorisés** : le profil ne s'ouvre que sur ses téléphones, même avec le bon code.
+  - Le premier téléphone qui se connecte avec le bon code est autorisé automatiquement.
+  - Ajouter un téléphone : sur un téléphone déjà autorisé, **Plus › Mes téléphones › Ajouter un téléphone** → un code
+    à 6 chiffres valable 15 minutes, à taper sur le nouveau téléphone après le code personnel.
+  - Téléphone perdu : le retirer dans Plus › Mes téléphones (la gérante peut aussi retirer ceux d'Antoinette dans Équipe).
+  - Effacer les données du navigateur ou réinstaller l'application = le téléphone n'est plus reconnu (il faut un code d'ajout).
+    Conseil : autorisez **deux** appareils (votre téléphone et un ordinateur, par exemple).
+- **Alertes** sur l'accueil : code faux, téléphone non autorisé, profil bloqué, nouveau téléphone. La gérante voit celles de tout le monde.
+- **Secours** (la gérante a perdu tous ses téléphones ou est bloquée) : dans le Google Sheet, Extensions › Apps Script,
+  choisir la fonction **secoursGerante** en haut, puis **Exécuter**. Le profil gérante est débloqué et ses téléphones retirés ;
+  le prochain téléphone qui se connecte avec le bon code est autorisé.
 - Les codes ne sont jamais enregistrés en clair.
 
 ## Règles de saisie
