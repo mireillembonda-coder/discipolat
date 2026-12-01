@@ -360,7 +360,7 @@
   };
 
   function resumeJour(j) {
-    function saisie(sess) { return j.recettes.filter(function (r) { return r.session === sess; }); }
+    function saisie(sess) { return j.recettes.filter(function (r) { return r.session === sess && !r.controleDe; }); }
     if (!j.totaux) {
       // caissière : seulement l'état des caisses
       return '<div class="carte"><h2>Caisses d\'aujourd\'hui</h2><ul class="liste">' + S.d.listes.sessions.map(function (s) {
@@ -381,7 +381,9 @@
         return ch('Caisse du ' + s.toLowerCase(), n ? F(t.parSession[s]) : '<span class="doux" style="font-size:.9rem;font-weight:500">pas encore saisie</span>');
       }).join('') +
       ch('Sorties', F(t.sorties)) + ch('Entrées', F(t.entrees)) +
-      '</div>' + (t.ecart ? '<p class="petit" style="margin:10px 0 0;color:' + (t.ecart < 0 ? 'var(--rouge)' : 'var(--doux)') + '">Écart de caisse cumulé : <b class="num">' + Fsigne(t.ecart) + '</b></p>' : '') + '</div>';
+      '</div>' + (j.anomalies ? '<p class="petit" style="margin:10px 0 0;color:var(--rouge)"><b>⚠ ' + j.anomalies + ' caisse' + (j.anomalies > 1 ? 's' : '') +
+        ' avec des montants différents entre la caissière et le contrôle</b> — voir l\'onglet Caisse.</p>' : '') +
+      (t.ecart ? '<p class="petit" style="margin:10px 0 0;color:' + (t.ecart < 0 ? 'var(--rouge)' : 'var(--doux)') + '">Écart de caisse cumulé : <b class="num">' + Fsigne(t.ecart) + '</b></p>' : '') + '</div>';
   }
 
   function blocRemplacements() {
@@ -432,13 +434,37 @@
           '<div class="chiffre fort"><div class="l">Recettes du jour</div><div class="v num">' + F(j.totaux.recettes) + '</div></div>' +
           '<div class="chiffre' + (j.totaux.ecart < 0 ? ' rouge' : '') + '"><div class="l">Écart (vs logiciel)</div><div class="v num">' + Fsigne(j.totaux.ecart) + '</div></div></div></div>';
       }
-      html += j.recettes.length ? j.recettes.map(carteRecette).join('') : '<div class="carte"><p class="vide-msg">Aucune caisse saisie pour ce jour.</p></div>';
+      var principales = j.recettes.filter(function (r) { return !r.controleDe; });
+      html += principales.length ? principales.map(function (r) {
+        return carteRecette(r, j.recettes.filter(function (x) { return x.controleDe === r.id; }));
+      }).join('') : '<div class="carte"><p class="vide-msg">Aucune caisse saisie pour ce jour.</p></div>';
       el('listeCaisse').innerHTML = html;
       lierActions(el('listeCaisse'));
     }).catch(erreur);
   };
 
-  function carteRecette(r) {
+  function blocControles(r, controles) {
+    if (!controles || !controles.length) return '';
+    var an = r.anomalies || [];
+    var html = '<div class="' + (an.length ? 'ecart ko' : 'ecart ok') + '" style="margin:10px 0 0;display:block">';
+    if (!an.length) {
+      html += 'Contrôle par ' + controles.map(function (c) { return esc(c.saisiPar); }).join(', ') + ' : mêmes montants ✓';
+    } else {
+      html += '<b>⚠ Anomalie</b> : les montants ne sont pas les mêmes<br>' + an.map(function (a) {
+        return esc(a.nom) + ' : <b class="num">' + F(a.caisse) + '</b> (' + esc(r.saisiPar) + ') / <b class="num">' + F(a.controle) + '</b> (' + esc(a.par) + ')';
+      }).join('<br>');
+    }
+    html += '</div>';
+    html += controles.map(function (c) {
+      var btns = c.modifiable ? ' <button class="btn petit contour" data-act="modifierCaisse" data-id="' + esc(c.id) + '">Modifier</button>' +
+        ' <button class="btn petit danger" data-act="supprimerCaisse" data-id="' + esc(c.id) + '">Supprimer</button>' : '';
+      return '<p class="petit doux" style="margin:8px 0 0">Recomptage de ' + esc(c.saisiPar) + ' à ' + esc(heure(c.saisiLe)) +
+        ' : <span class="num">' + F(c.total) + '</span> (non compté dans les recettes)' + btns + '</p>';
+    }).join('');
+    return html;
+  }
+
+  function carteRecette(r, controles) {
     if (r.masque) {
       return '<div class="carte"><div class="carte-titre"><h2>Caisse du ' + esc(r.session.toLowerCase()) + '</h2><span class="puce">Saisie ✓</span></div>' +
         '<p class="petit doux" style="margin:0">Saisie par ' + esc(r.saisiPar) + '</p></div>';
@@ -458,7 +484,7 @@
     var btnLogiciel = peut('tresorerie') ? '<button class="btn petit' + (r.logiciel !== '' && r.logiciel != null ? ' contour' : '') + '" data-act="logicielCaisse" data-id="' + esc(r.id) + '">' +
       (r.logiciel !== '' && r.logiciel != null ? 'Corriger le chiffre du logiciel' : 'Saisir le chiffre du logiciel') + '</button>' : '';
     return '<div class="carte"><div class="carte-titre"><h2>Caisse du ' + esc(r.session.toLowerCase()) + ' · ' + esc(r.saisiPar) + '</h2><b class="num" style="font-size:1.15rem">' + F(r.total) + '</b></div>' +
-      '<div class="detail">' + det + '</div>' + ecart +
+      '<div class="detail">' + det + '</div>' + ecart + blocControles(r, controles) +
       (r.observation ? '<p class="petit" style="margin:10px 0 0">« ' + esc(r.observation) + ' »</p>' : '') +
       '<p class="petit doux" style="margin:10px 0 0">Saisie par ' + esc(r.saisiPar) + ' à ' + esc(heure(r.saisiLe)) +
       (r.modifiePar ? ' · modifiée par ' + esc(r.modifiePar) + ' le ' + esc(dateCourte(r.modifieLe)) + ' à ' + esc(heure(r.modifieLe)) : '') + '</p>' +
@@ -492,7 +518,8 @@
       '<div id="cSortiesDet" class="petit doux" style="padding:0 0 8px"></div></div>' +
       '<div class="total-bloc"><span>Total vendu</span><span class="num" id="cTotal">0 F</span></div>' +
       '<p class="petit doux" style="margin:-4px 2px 12px">Total vendu = versement + Orange Money + MoMo + … + sorties faites dans sa caisse. ' +
-      'Les sorties se saisissent dans « Sorties » (l\'argent sort de : Caisse, matin ou soir) ; elles s\'ajoutent ici toutes seules.</p>' +
+      'Les sorties se saisissent dans « Sorties » (l\'argent sort de : Caisse, matin ou soir) ; elles s\'ajoutent ici toutes seules.' +
+      (r.controleDe || peut('tresorerie') ? ' Si la caisse de cette séance est déjà saisie par la caissière, cette saisie sert de <b>contrôle</b> : elle n\'est pas comptée deux fois.' : '') + '</p>' +
       (peut('tresorerie') ? '<div class="champ"><label for="cLogiciel">Chiffre indiqué par le logiciel / ticket Z</label><input id="cLogiciel" inputmode="numeric" placeholder="Facultatif" value="' +
       (r.logiciel !== '' && r.logiciel != null ? formatSaisie(r.logiciel) : '') + '"><div class="aide">Pour calculer automatiquement le manque ou l\'excédent.</div></div>' :
       '<p class="petit doux" style="margin:0 2px 12px">Le chiffre du logiciel sera saisi par la caissière principale.</p>') +
@@ -504,7 +531,7 @@
       v.querySelectorAll('#segSession button').forEach(function (b) {
         b.onclick = function () { sess = b.dataset.v; v.querySelectorAll('#segSession button').forEach(function (x) { x.classList.toggle('actif', x === b); }); calc(); };
       });
-      var proprietaire = r.saisiParId || S.d.user.id, sortiesJour = null;
+      var sortiesJour = null;
       function chargerSorties() {
         var d = v.querySelector('#cDate').value;
         sortiesJour = null; calc();
@@ -518,7 +545,7 @@
       function calc() {
         var t = 0;
         v.querySelectorAll('[data-m]').forEach(function (i) { t += Number(lireMontant(i.value) || 0); });
-        var mes = (sortiesJour || []).filter(function (m) { return m.session === sess && m.saisiParId === proprietaire; });
+        var mes = (sortiesJour || []).filter(function (m) { return m.session === sess; });
         var so = mes.reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
         v.querySelector('#cSorties').textContent = sortiesJour ? F(so) : '…';
         v.querySelector('#cSortiesDet').innerHTML = mes.length ? mes.map(function (m) {
@@ -549,10 +576,11 @@
           logiciel: cl ? lireMontant(cl.value) : '' };
         v.querySelectorAll('[data-m]').forEach(function (i) { o[i.dataset.m] = lireMontant(i.value); });
         var deja = S.journee[o.date] && S.journee[o.date].recettes.filter(function (x) { return x.session === o.session && x.id !== o.id; });
-        if (deja && deja.length && !confirm('Une caisse du ' + o.session.toLowerCase() + ' existe déjà pour ce jour (saisie par ' + deja[0].saisiPar + '). En ajouter une autre ?')) return;
+        if (deja && deja.length && !peut('tresorerie') && !confirm('Une caisse du ' + o.session.toLowerCase() + ' existe déjà pour ce jour (saisie par ' + deja[0].saisiPar +
+          '). Votre saisie servira de contrôle et ne sera pas comptée deux fois. Continuer ?')) return;
         var btn = f.querySelector('[type=submit]'); btn.disabled = true;
-        appel('enregistrerRecette', jeton(), o).then(function () {
-          fermerFeuille(); toast('Caisse enregistrée ✓');
+        appel('enregistrerRecette', jeton(), o).then(function (x) {
+          fermerFeuille(); toast(x && x.controle ? 'Contrôle enregistré ✓ (non compté deux fois)' : 'Caisse enregistrée ✓');
           S.dateCaisse = o.date;
           if (S.onglet === 'caisse' || S.onglet === 'accueil') afficher(S.onglet);
         }, function (e) { btn.disabled = false; erreur(e); });
@@ -637,7 +665,7 @@
       }).join('') + '</select></div>' +
       '<div class="champ" id="zSeance"><label>De quelle caisse ?</label><div class="segment" id="segSeance">' + L.sessions.map(function (x) {
         return '<button type="button" data-v="' + x + '">Caisse du ' + x.toLowerCase() + '</button>'; }).join('') + '</div>' +
-        '<div class="aide">Cette sortie compte dans la caisse de ' + esc(m.saisiPar || S.d.user.nom) + ' (elle s\'ajoute à ce qu\'elle a vendu).</div></div>' +
+        '<div class="aide">Cette sortie compte dans la caisse de cette séance (elle s\'ajoute à ce que la caissière a vendu).</div></div>' +
       '<div class="champ" id="zBanque"><label for="oMode">Payé par</label><div class="segment" id="segMode"><button type="button" data-v="Chèque">Chèque</button><button type="button" data-v="Virement">Virement</button></div></div>' +
       '<div class="champ" id="zRef"><label for="oRef" id="lRef">N° facture / BL</label><input id="oRef" value="' + esc(m.reference || '') + '" placeholder="Facultatif"></div>' +
       '<div class="champ"><label for="oLib">Détail</label><input id="oLib" value="' + esc(m.libelle || '') + '" placeholder="Ex. : facture de novembre, achat de sachets…"></div>' +

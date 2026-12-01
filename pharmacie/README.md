@@ -38,6 +38,13 @@ Le gérant les renomme dans **Plus › Équipe et accès** (et peut en ajouter).
   Les sorties faites chez la caissière principale (« L'argent sort de : Caissière principale ») ne touchent pas la caisse des caissières.
 - **Chiffre du logiciel / ticket Z** : saisi par la **caissière principale** (ou la gérante), bouton « Saisir le chiffre du logiciel »
   sur la caisse. La caissière ne le voit pas dans son formulaire. Le manque ou l'excédent est calculé tout seul.
+- **Une seule caisse comptée par séance** (jour + matin/soir) : celle de la caissière. Si la caissière principale
+  (ou quelqu'un d'autre) saisit aussi la caisse de cette séance, c'est un **contrôle** (recomptage) : il est gardé,
+  comparé montant par montant (⚠ anomalie signalée sur la caisse et sur l'accueil s'il y a une différence),
+  mais **jamais compté dans les recettes**. Un chiffre du logiciel saisi dans un contrôle est reporté sur la caisse.
+- Les sorties « depuis la Caisse » comptent dans la caisse de la séance (matin ou soir), quelle que soit la personne qui les saisit.
+- Version 1.4 : au premier chargement, l'application range l'historique (les doublons déjà saisis deviennent des
+  contrôles, les anciennes sorties de caisse sont rattachées à la séance d'après l'heure de saisie : avant 17 h = matin).
 - Une caissière peut corriger ou supprimer **sa propre** saisie **le jour même**. Après, seul le gérant peut.
 - On ne peut pas saisir une date future, ni (sauf le gérant) une date de plus de 2 jours.
 - **Sorties** : catégorie, fournisseur (les 2 principaux en tête de liste), montant, mode de paiement, N° de facture / BL.
