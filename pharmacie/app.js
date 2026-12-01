@@ -445,20 +445,26 @@
     }
     var det = S.d.listes.encaissements.filter(function (e) { return Number(r[e.cle]); }).map(function (e) {
       return '<span class="k">' + esc(e.nom) + '</span><span class="num droite">' + F(r[e.cle]) + '</span>';
-    }).join('');
+    }).join('') + (Number(r.sortiesCaisse) ? '<span class="k">Sorties de sa caisse</span><span class="num droite">' + F(r.sortiesCaisse) + '</span>' : '');
     var ecart = '';
     if (r.logiciel !== '' && r.logiciel != null) {
       var ec = Number(r.ecart || 0);
-      ecart = '<div class="ecart ' + (ec === 0 ? 'ok' : 'ko') + '" style="margin:10px 0 0">Logiciel : <b class="num">' + F(r.logiciel) + '</b> · ' +
+      ecart = '<div class="ecart ' + (ec === 0 ? 'ok' : 'ko') + '" style="margin:10px 0 0">Logiciel : <b class="num">' + F(r.logiciel) + '</b>' +
+        (r.logicielPar ? ' <span class="petit">(' + esc(r.logicielPar) + ')</span>' : '') + ' · ' +
         (ec === 0 ? 'Caisse juste ✓' : (ec < 0 ? 'Manque ' : 'Excédent ') + '<b class="num">' + F(Math.abs(ec)) + '</b>') + '</div>';
+    } else {
+      ecart = '<p class="petit doux" style="margin:10px 0 0">Chiffre du logiciel : pas encore saisi.</p>';
     }
-    return '<div class="carte"><div class="carte-titre"><h2>Caisse du ' + esc(r.session.toLowerCase()) + '</h2><b class="num" style="font-size:1.15rem">' + F(r.total) + '</b></div>' +
+    var btnLogiciel = peut('tresorerie') ? '<button class="btn petit' + (r.logiciel !== '' && r.logiciel != null ? ' contour' : '') + '" data-act="logicielCaisse" data-id="' + esc(r.id) + '">' +
+      (r.logiciel !== '' && r.logiciel != null ? 'Corriger le chiffre du logiciel' : 'Saisir le chiffre du logiciel') + '</button>' : '';
+    return '<div class="carte"><div class="carte-titre"><h2>Caisse du ' + esc(r.session.toLowerCase()) + ' · ' + esc(r.saisiPar) + '</h2><b class="num" style="font-size:1.15rem">' + F(r.total) + '</b></div>' +
       '<div class="detail">' + det + '</div>' + ecart +
       (r.observation ? '<p class="petit" style="margin:10px 0 0">« ' + esc(r.observation) + ' »</p>' : '') +
       '<p class="petit doux" style="margin:10px 0 0">Saisie par ' + esc(r.saisiPar) + ' à ' + esc(heure(r.saisiLe)) +
       (r.modifiePar ? ' · modifiée par ' + esc(r.modifiePar) + ' le ' + esc(dateCourte(r.modifieLe)) + ' à ' + esc(heure(r.modifieLe)) : '') + '</p>' +
-      (r.modifiable ? '<div class="rangee-btn" style="margin-top:12px"><button class="btn petit contour" data-act="modifierCaisse" data-id="' + esc(r.id) + '">Modifier</button>' +
-        '<button class="btn petit danger" data-act="supprimerCaisse" data-id="' + esc(r.id) + '">Supprimer</button></div>' : '') + '</div>';
+      (r.modifiable || btnLogiciel ? '<div class="rangee-btn" style="margin-top:12px">' + btnLogiciel +
+        (r.modifiable ? '<button class="btn petit contour" data-act="modifierCaisse" data-id="' + esc(r.id) + '">Modifier</button>' +
+        '<button class="btn petit danger" data-act="supprimerCaisse" data-id="' + esc(r.id) + '">Supprimer</button>' : '') + '</div>' : '') + '</div>';
   }
 
   function trouverRecette(id) {
@@ -477,27 +483,51 @@
         return '<button type="button" data-v="' + s + '" class="' + (s === sess ? 'actif' : '') + '">' + s + '</button>';
       }).join('') + '</div></div>' +
       '<div class="champ"><label for="cDate">Date</label><input type="date" id="cDate" value="' + date + '" max="' + S.d.aujourdhui + '" required></div>' +
-      '<div class="section-titre" style="margin-top:6px">Encaissements (en francs CFA)</div><div class="carte" style="padding:8px 14px">' +
+      '<div class="section-titre" style="margin-top:6px">Ce que la caissière a (en francs CFA)</div><div class="carte" style="padding:8px 14px">' +
       L.encaissements.map(function (e) {
         return '<div class="montant-ligne"><label for="m_' + e.cle + '">' + esc(e.nom) + '</label><input id="m_' + e.cle + '" data-m="' + e.cle +
           '" inputmode="numeric" placeholder="0" value="' + (Number(r[e.cle]) ? formatSaisie(r[e.cle]) : '') + '"></div>';
-      }).join('') + '</div>' +
-      '<div class="total-bloc"><span>Total encaissé</span><span class="num" id="cTotal">0 F</span></div>' +
-      '<div class="champ"><label for="cLogiciel">Chiffre indiqué par le logiciel / ticket Z</label><input id="cLogiciel" inputmode="numeric" placeholder="Facultatif" value="' +
-      (r.logiciel !== '' && r.logiciel != null ? formatSaisie(r.logiciel) : '') + '"><div class="aide">Pour calculer automatiquement le manque ou l\'excédent.</div></div>' +
+      }).join('') +
+      '<div class="montant-ligne"><label>Sorties faites dans sa caisse</label><b class="num" id="cSorties">0 F</b></div>' +
+      '<div id="cSortiesDet" class="petit doux" style="padding:0 0 8px"></div></div>' +
+      '<div class="total-bloc"><span>Total vendu</span><span class="num" id="cTotal">0 F</span></div>' +
+      '<p class="petit doux" style="margin:-4px 2px 12px">Total vendu = versement + Orange Money + MoMo + … + sorties faites dans sa caisse. ' +
+      'Les sorties se saisissent dans « Sorties » (l\'argent sort de : Caisse, matin ou soir) ; elles s\'ajoutent ici toutes seules.</p>' +
+      (peut('tresorerie') ? '<div class="champ"><label for="cLogiciel">Chiffre indiqué par le logiciel / ticket Z</label><input id="cLogiciel" inputmode="numeric" placeholder="Facultatif" value="' +
+      (r.logiciel !== '' && r.logiciel != null ? formatSaisie(r.logiciel) : '') + '"><div class="aide">Pour calculer automatiquement le manque ou l\'excédent.</div></div>' :
+      '<p class="petit doux" style="margin:0 2px 12px">Le chiffre du logiciel sera saisi par la caissière principale.</p>') +
       '<div id="cEcart"></div>' +
       '<div class="champ"><label for="cObs">Observation</label><textarea id="cObs" placeholder="Billet abîmé, client à crédit, erreur de rendu…">' + esc(r.observation || '') + '</textarea></div>' +
       '<button class="btn bloc" type="submit">' + (r.id ? 'Enregistrer les modifications' : 'Enregistrer la caisse') + '</button></form>';
     ouvrirFeuille(r.id ? 'Modifier la caisse' : 'Saisir une caisse', html, function (v) {
       var f = v.querySelector('#fCaisse');
       v.querySelectorAll('#segSession button').forEach(function (b) {
-        b.onclick = function () { sess = b.dataset.v; v.querySelectorAll('#segSession button').forEach(function (x) { x.classList.toggle('actif', x === b); }); };
+        b.onclick = function () { sess = b.dataset.v; v.querySelectorAll('#segSession button').forEach(function (x) { x.classList.toggle('actif', x === b); }); calc(); };
       });
+      var proprietaire = r.saisiParId || S.d.user.id, sortiesJour = null;
+      function chargerSorties() {
+        var d = v.querySelector('#cDate').value;
+        sortiesJour = null; calc();
+        appel('journee', jeton(), d).then(function (j) {
+          S.journee[d] = j;
+          if (v.querySelector('#cDate').value !== d) return;
+          sortiesJour = j.sortiesCaisse || []; calc();
+        }).catch(function () { sortiesJour = []; calc(); });
+      }
+      v.querySelector('#cDate').addEventListener('change', chargerSorties);
       function calc() {
         var t = 0;
         v.querySelectorAll('[data-m]').forEach(function (i) { t += Number(lireMontant(i.value) || 0); });
+        var mes = (sortiesJour || []).filter(function (m) { return m.session === sess && m.saisiParId === proprietaire; });
+        var so = mes.reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
+        v.querySelector('#cSorties').textContent = sortiesJour ? F(so) : '…';
+        v.querySelector('#cSortiesDet').innerHTML = mes.length ? mes.map(function (m) {
+          return esc(m.fournisseur || m.categorie) + (m.libelle ? ' (' + esc(m.libelle) + ')' : '') + ' : <span class="num">' + F(m.montant) + '</span>';
+        }).join('<br>') : (sortiesJour ? 'Aucune sortie saisie pour cette caisse.' : '');
+        t += so;
         v.querySelector('#cTotal').textContent = F(t);
-        var lg = lireMontant(v.querySelector('#cLogiciel').value);
+        var cl = v.querySelector('#cLogiciel');
+        var lg = cl ? lireMontant(cl.value) : (r.logiciel !== '' && r.logiciel != null ? r.logiciel : '');
         var ec = v.querySelector('#cEcart');
         if (lg === '') { ec.innerHTML = ''; return; }
         var e = t - Number(lg);
@@ -511,11 +541,12 @@
           calc();
         });
       });
-      calc();
+      chargerSorties();
       f.onsubmit = function (ev) {
         ev.preventDefault();
+        var cl = v.querySelector('#cLogiciel');
         var o = { id: r.id || '', date: v.querySelector('#cDate').value, session: sess, observation: v.querySelector('#cObs').value,
-          logiciel: lireMontant(v.querySelector('#cLogiciel').value) };
+          logiciel: cl ? lireMontant(cl.value) : '' };
         v.querySelectorAll('[data-m]').forEach(function (i) { o[i.dataset.m] = lireMontant(i.value); });
         var deja = S.journee[o.date] && S.journee[o.date].recettes.filter(function (x) { return x.session === o.session && x.id !== o.id; });
         if (deja && deja.length && !confirm('Une caisse du ' + o.session.toLowerCase() + ' existe déjà pour ce jour (saisie par ' + deja[0].saisiPar + '). En ajouter une autre ?')) return;
@@ -559,7 +590,7 @@
     if (!l.length) return '<p class="vide-msg">' + vide + '</p>';
     return '<ul class="liste">' + l.map(function (x) {
       return '<li><div class="corps"><div class="ligne1"><span>' + esc(x.fournisseur || x.categorie) + '</span><span class="num">' + F(x.montant) + '</span></div>' +
-        '<div class="ligne2">' + (x.fournisseur ? esc(x.categorie) + ' · ' : '') + esc(x.compte ? nomCompte(x.compte) + (x.compte === 'banque' ? ' (' + x.mode.toLowerCase() + ')' : '') : x.mode) +
+        '<div class="ligne2">' + (x.fournisseur ? esc(x.categorie) + ' · ' : '') + esc(x.compte ? nomCompte(x.compte) + (x.compte === 'banque' ? ' (' + x.mode.toLowerCase() + ')' : '') + (x.session && x.compte === 'caisse' ? ' du ' + x.session.toLowerCase() + ' · ' + (x.saisiPar || '') : '') : x.mode) +
         (x.reference ? ' · N° ' + esc(x.reference) : '') + (x.rapproche === 'oui' ? ' · <span class="puce">Passé en banque</span>' : '') +
         (x.libelle ? '<br>' + esc(x.libelle) : '') + '<br>Par ' + esc(x.saisiPar) + ' à ' + esc(heure(x.saisiLe)) +
         (x.modifiePar ? ' · modifiée par ' + esc(x.modifiePar) : '') + '</div>' +
@@ -593,6 +624,7 @@
     var parRole = { caissiere: 'caisse', principale: 'principale', admin: 'banque' };
     var compteDefaut = m.compte || (L.comptesSortie.indexOf(parRole[S.d.user.role]) !== -1 ? parRole[S.d.user.role] : L.comptesSortie[0]);
     var modeBanque = m.mode === 'Virement' ? 'Virement' : 'Chèque';
+    var seance = m.session || (new Date().getHours() < 14 ? 'Matin' : 'Soir');
     var html = '<form id="fMvt" autocomplete="off">' +
       (m.id ? '' : '<div class="champ"><div class="segment" id="segSens"><button type="button" data-v="Sortie">Sortie (paiement)</button><button type="button" data-v="Entrée">Entrée d\'argent</button></div></div>') +
       '<div class="champ"><label for="oDate">Date</label><input type="date" id="oDate" value="' + date + '" max="' + S.d.aujourdhui + '" required></div>' +
@@ -603,6 +635,9 @@
       '<div class="champ"><label for="oCompte" id="lCompte">L\'argent sort de</label><select id="oCompte">' + L.comptesSortie.map(function (c) {
         return '<option value="' + c + '"' + (c === compteDefaut ? ' selected' : '') + '>' + esc(nomCompte(c)) + '</option>';
       }).join('') + '</select></div>' +
+      '<div class="champ" id="zSeance"><label>De quelle caisse ?</label><div class="segment" id="segSeance">' + L.sessions.map(function (x) {
+        return '<button type="button" data-v="' + x + '">Caisse du ' + x.toLowerCase() + '</button>'; }).join('') + '</div>' +
+        '<div class="aide">Cette sortie compte dans la caisse de ' + esc(m.saisiPar || S.d.user.nom) + ' (elle s\'ajoute à ce qu\'elle a vendu).</div></div>' +
       '<div class="champ" id="zBanque"><label for="oMode">Payé par</label><div class="segment" id="segMode"><button type="button" data-v="Chèque">Chèque</button><button type="button" data-v="Virement">Virement</button></div></div>' +
       '<div class="champ" id="zRef"><label for="oRef" id="lRef">N° facture / BL</label><input id="oRef" value="' + esc(m.reference || '') + '" placeholder="Facultatif"></div>' +
       '<div class="champ"><label for="oLib">Détail</label><input id="oLib" value="' + esc(m.libelle || '') + '" placeholder="Ex. : facture de novembre, achat de sachets…"></div>' +
@@ -622,6 +657,8 @@
         nouveau.hidden = selFour.value !== '__nouveau';
         var banque = selCompte.value === 'banque';
         v.querySelector('#zBanque').hidden = !banque;
+        v.querySelector('#zSeance').hidden = !(sens === 'Sortie' && selCompte.value === 'caisse');
+        v.querySelectorAll('#segSeance button').forEach(function (b) { b.classList.toggle('actif', b.dataset.v === seance); });
         v.querySelector('#zRef').hidden = sens !== 'Sortie' && !banque;
         v.querySelector('#lRef').textContent = banque ? (modeBanque === 'Chèque' ? 'N° du chèque' : 'Référence du virement') : 'N° facture / BL';
         v.querySelector('#lCompte').textContent = sens === 'Sortie' ? 'L\'argent sort de' : 'L\'argent arrive dans';
@@ -629,6 +666,7 @@
       }
       selCompte.onchange = majFour;
       v.querySelectorAll('#segMode button').forEach(function (b) { b.onclick = function () { modeBanque = b.dataset.v; majFour(); }; });
+      v.querySelectorAll('#segSeance button').forEach(function (b) { b.onclick = function () { seance = b.dataset.v; majFour(); }; });
       function majSens() {
         v.querySelectorAll('#segSens button').forEach(function (b) { b.classList.toggle('actif', b.dataset.v === sens); });
         v.querySelector('.feuille-entete h2').textContent = m.id ? 'Modifier l\'opération' : (sens === 'Sortie' ? 'Nouvelle sortie' : 'Nouvelle entrée');
@@ -644,7 +682,7 @@
       f.onsubmit = function (ev) {
         ev.preventDefault();
         var o = { id: m.id || '', sens: sens, date: v.querySelector('#oDate').value, categorie: selCat.value, fournisseurId: selFour.value,
-          montant: lireMontant(mt.value), compte: selCompte.value, mode: modeBanque,
+          montant: lireMontant(mt.value), compte: selCompte.value, mode: modeBanque, session: seance,
           reference: !v.querySelector('#zRef').hidden ? v.querySelector('#oRef').value : '',
           libelle: v.querySelector('#oLib').value };
         var c = cats().filter(function (x) { return x.nom === o.categorie; })[0];
@@ -971,7 +1009,8 @@
             Math.max(2, x.montant * 100 / max) + '%"></span></div></div>';
         }).join('') + '</div>';
       }
-      var modes = L.encaissements.map(function (e) { return { nom: e.nom, montant: t.parMode[e.cle] }; }).filter(function (x) { return x.montant; });
+      var modes = L.encaissements.map(function (e) { return { nom: e.nom, montant: t.parMode[e.cle] }; })
+        .concat([{ nom: 'Sorties payées dans les caisses', montant: t.parMode.sortiesCaisse }]).filter(function (x) { return x.montant; });
       var html = '<div class="carte"><div class="chiffres">' + ch('Recettes du mois', F(t.recettes), 'fort') + ch('Sorties du mois', F(t.sorties)) +
         ch('Dont dépenses', F(t.charges)) + ch('Entrées diverses', F(t.entrees)) +
         ch('Recettes − sorties', Fsigne(t.recettes + t.entrees - t.sorties), (t.recettes + t.entrees - t.sorties) < 0 ? 'rouge' : '') +
@@ -999,9 +1038,9 @@
     var b = S.bilan; if (!b) return;
     var L = S.d.listes, lignes;
     if (quoi === 'recettes') {
-      lignes = [['Date', 'Caisse'].concat(L.encaissements.map(function (e) { return e.nom; }), ['Total', 'Logiciel', 'Écart', 'Saisie par', 'Observation'])];
+      lignes = [['Date', 'Caisse'].concat(L.encaissements.map(function (e) { return e.nom; }), ['Sorties de caisse', 'Total vendu', 'Logiciel', 'Écart', 'Saisie par', 'Observation'])];
       b.recettes.forEach(function (r) {
-        lignes.push([r.date, r.session].concat(L.encaissements.map(function (e) { return r[e.cle]; }), [r.total, r.logiciel, r.ecart, r.saisiPar, r.observation]));
+        lignes.push([r.date, r.session].concat(L.encaissements.map(function (e) { return r[e.cle]; }), [r.sortiesCaisse, r.total, r.logiciel, r.ecart, r.saisiPar, r.observation]));
       });
     } else {
       lignes = [['Date', 'Sens', 'Catégorie', 'Fournisseur', 'N° facture/chèque', 'Détail', 'Compte', 'Mode', 'Montant', 'Saisie par']];
@@ -1165,6 +1204,16 @@
     fermer: fermerFeuille,
     aller: function (b) { afficher(b.dataset.onglet); },
     nouvelleCaisse: function () { formCaisse(); },
+    logicielCaisse: function (b) {
+      var r = trouverRecette(b.dataset.id); if (!r) return;
+      var actuel = r.logiciel !== '' && r.logiciel != null ? String(r.logiciel) : '';
+      var v = prompt('Chiffre du logiciel pour la caisse du ' + r.session.toLowerCase() + ' de ' + r.saisiPar + '\n(total vendu déclaré : ' + F(r.total) + ')', actuel);
+      if (v === null) return;
+      appel('chiffreLogiciel', jeton(), r.id, lireMontant(v)).then(function (x) {
+        toast(x.logiciel === '' ? 'Chiffre effacé' : (x.ecart === 0 ? 'Caisse juste ✓' : (x.ecart < 0 ? 'Manque ' : 'Excédent ') + F(Math.abs(x.ecart))));
+        afficher(S.onglet);
+      }, erreur);
+    },
     modifierCaisse: function (b) { var r = trouverRecette(b.dataset.id); if (r) formCaisse(r); },
     supprimerCaisse: function (b) {
       var r = trouverRecette(b.dataset.id);

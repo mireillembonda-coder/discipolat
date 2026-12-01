@@ -31,8 +31,13 @@ Le gérant les renomme dans **Plus › Équipe et accès** (et peut en ajouter).
 
 ## Règles de saisie
 
-- **Caisse** : date, caisse du matin ou du soir, montants par mode (espèces, Orange Money, MTN MoMo, chèques, crédit clients). Si on tape le chiffre du **logiciel / ticket Z**, le manque ou
-  l'excédent est calculé tout seul.
+- **Caisse** : date, caisse du matin ou du soir, **versement (espèces)**, Orange Money, MTN MoMo (et chèques, crédit clients).
+  **Total vendu = versement + Orange Money + MoMo + … + sorties faites dans sa caisse.**
+- **Sorties de la caissière** : saisies dans « Sorties » avec « L'argent sort de : Caisse » et **la caisse du matin ou du soir**.
+  Elles s'ajoutent toutes seules à **sa** caisse (même jour, même séance, même caissière), même si la sortie est saisie après la caisse.
+  Les sorties faites chez la caissière principale (« L'argent sort de : Caissière principale ») ne touchent pas la caisse des caissières.
+- **Chiffre du logiciel / ticket Z** : saisi par la **caissière principale** (ou la gérante), bouton « Saisir le chiffre du logiciel »
+  sur la caisse. La caissière ne le voit pas dans son formulaire. Le manque ou l'excédent est calculé tout seul.
 - Une caissière peut corriger ou supprimer **sa propre** saisie **le jour même**. Après, seul le gérant peut.
 - On ne peut pas saisir une date future, ni (sauf le gérant) une date de plus de 2 jours.
 - **Sorties** : catégorie, fournisseur (les 2 principaux en tête de liste), montant, mode de paiement, N° de facture / BL.
