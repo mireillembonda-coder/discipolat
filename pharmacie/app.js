@@ -531,7 +531,8 @@
     }
     var det = S.d.listes.encaissements.filter(function (e) { return Number(r[e.cle]); }).map(function (e) {
       return '<span class="k">' + esc(e.nom) + '</span><span class="num droite">' + F(r[e.cle]) + '</span>';
-    }).join('') + (Number(r.sortiesCaisse) ? '<span class="k">Sorties de sa caisse</span><span class="num droite">' + F(r.sortiesCaisse) + '</span>' : '');
+    }).join('') + (Number(r.sortiesCaisse) ? '<span class="k">Sorties de sa caisse</span><span class="num droite">' + F(r.sortiesCaisse) + '</span>' : '') +
+      (Number(r.ticketsAnnules) ? '<span class="k doux">Tickets à annuler (non comptés)</span><span class="num droite doux">' + F(r.ticketsAnnules) + '</span>' : '');
     var ecart = '';
     if (r.logiciel !== '' && r.logiciel != null) {
       var ec = Number(r.ecart || 0);
@@ -677,7 +678,9 @@
   function listeMouvements(l, vide) {
     if (!l.length) return '<p class="vide-msg">' + vide + '</p>';
     return '<ul class="liste">' + l.map(function (x) {
-      return '<li><div class="corps"><div class="ligne1"><span>' + esc(x.fournisseur || x.categorie) + '</span><span class="num">' + F(x.montant) + '</span></div>' +
+      var memo = S.d.listes.sorties.some(function (c) { return c.pourMemoire && c.nom === x.categorie; }) && x.sens !== 'Entrée';
+      return '<li><div class="corps"><div class="ligne1"><span>' + esc(x.fournisseur || x.categorie) + (memo ? ' <span class="puce neutre">pour mémoire</span>' : '') +
+        '</span><span class="num"' + (memo ? ' style="text-decoration:line-through;opacity:.6"' : '') + '>' + F(x.montant) + '</span></div>' +
         '<div class="ligne2">' + (x.fournisseur ? esc(x.categorie) + ' · ' : '') + esc(x.compte ? nomCompte(x.compte) + (x.compte === 'banque' ? ' (' + x.mode.toLowerCase() + ')' : '') + (x.session && x.compte === 'caisse' ? ' du ' + x.session.toLowerCase() + ' · ' + (x.saisiPar || '') : '') : x.mode) +
         (x.reference ? ' · N° ' + esc(x.reference) : '') + (x.rapproche === 'oui' ? ' · <span class="puce">Passé en banque</span>' : '') +
         (x.libelle ? '<br>' + esc(x.libelle) : '') + '<br>Par ' + esc(x.saisiPar) + ' à ' + esc(heure(x.saisiLe)) +

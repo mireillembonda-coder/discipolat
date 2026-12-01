@@ -58,6 +58,9 @@ Le gérant les renomme dans **Plus › Équipe et accès** (et peut en ajouter).
   (ou quelqu'un d'autre) saisit aussi la caisse de cette séance, c'est un **contrôle** (recomptage) : il est gardé,
   comparé montant par montant (⚠ anomalie signalée sur la caisse et sur l'accueil s'il y a une différence),
   mais **jamais compté dans les recettes**. Un chiffre du logiciel saisi dans un contrôle est reporté sur la caisse.
+- **Tickets à annuler** : catégorie « pour mémoire ». Ils sont déjà retirés du chiffre du logiciel et ne sont pas de
+  l'argent qui sort : ils n'entrent dans aucun calcul (ni la caisse, ni les sorties, ni les comptes).
+  Les **retours avoir client** sont de vraies sorties : ils s'ajoutent à la caisse comme les autres.
 - Les sorties « depuis la Caisse » comptent dans la caisse de la séance (matin ou soir), quelle que soit la personne qui les saisit.
 - Version 1.4 : au premier chargement, l'application range l'historique (les doublons déjà saisis deviennent des
   contrôles, les anciennes sorties de caisse sont rattachées à la séance d'après l'heure de saisie : avant 17 h = matin).

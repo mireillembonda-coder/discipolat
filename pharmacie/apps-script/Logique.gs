@@ -9,7 +9,7 @@
  * Pour changer une liste (catégories de sorties, modes de paiement…), c'est ici.
  */
 
-var PH_VERSION = '1.5';
+var PH_VERSION = '1.6';
 
 /* ------------------------------------------------------------------ */
 /* Rôles et droits                                                     */
@@ -85,8 +85,14 @@ var PH_CATEGORIES_SORTIE = [
   { nom: 'Fournitures de bureau' },
   { nom: 'Réparations / maintenance' },
   { nom: 'Frais bancaires' },
+  { nom: 'Retour avoir client' },
+  // ticket enregistré dans le logiciel mais pas encaissé : il est déjà retiré du chiffre du logiciel,
+  // ce n'est PAS de l'argent qui sort. Noté pour mémoire, il n'entre dans aucun calcul.
+  { nom: 'Tickets à annuler', pourMemoire: true },
   { nom: 'Autre sortie' }
 ];
+var PH_CATEGORIES_MEMOIRE = PH_CATEGORIES_SORTIE.filter(function (c) { return c.pourMemoire; }).map(function (c) { return c.nom; });
+function phPourMemoire(m) { return m.sens !== 'Entrée' && PH_CATEGORIES_MEMOIRE.indexOf(m.categorie) !== -1; }
 var PH_CATEGORIE_FRAIS = 'Frais de retrait / transfert';
 
 var PH_CATEGORIES_ENTREE = [
@@ -492,6 +498,8 @@ function creerPharmacie(store, outils) {
       if (r.controleDe) return;
       var c = recettes.filter(function (x) { return x.controleDe === r.id; });
       r.controles = c.map(function (x) { return x.id; });
+      r.ticketsAnnules = store.lire('Mouvements').filter(function (m) { return m.date === d && phPourMemoire(m) && seanceSortie(m) === r.session; })
+        .reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
       r.anomalies = anomalies(r, c);
     });
     var res = {
@@ -547,6 +555,7 @@ function creerPharmacie(store, outils) {
     var nonCharges = PH_CATEGORIES_SORTIE.filter(function (c) { return c.charge === false; }).map(function (c) { return c.nom; });
     (mouvements || []).forEach(function (m) {
       var v = Number(m.montant || 0);
+      if (phPourMemoire(m)) return;
       if (m.sens === 'Entrée') { t.entrees += v; if (m.mode === 'Espèces') t.especesEntrees += v; }
       else {
         t.sorties += v;
@@ -633,7 +642,7 @@ function creerPharmacie(store, outils) {
     var h = Number(String(m.saisiLe || '').slice(11, 13));
     return isNaN(h) || h < 17 ? 'Matin' : 'Soir';
   }
-  function estSortieCaisse(m) { return m.sens !== 'Entrée' && compteMouvement(m) === 'caisse'; }
+  function estSortieCaisse(m) { return m.sens !== 'Entrée' && compteMouvement(m) === 'caisse' && !phPourMemoire(m); }
   function totalSortiesSeance(d, s) {
     return store.lire('Mouvements').filter(function (m) {
       return m.date === d && estSortieCaisse(m) && seanceSortie(m) === s;
@@ -686,6 +695,12 @@ function creerPharmacie(store, outils) {
   /** Mise à niveau 1.4 : rattache les anciennes sorties et transforme les doublons en contrôles (une seule fois). */
   function miseANiveau() {
     if (parametre('miseANiveau', '') === PH_VERSION) return;
+    store.lire('Mouvements').forEach(function (m) {
+      if (m.sens !== 'Entrée' && /ticket.*annul|^\s*T\.?A\.?\s*$/i.test(m.libelle || '') && !phPourMemoire(m))
+        store.maj('Mouvements', 'id', m.id, { categorie: 'Tickets à annuler' });
+      else if (m.sens !== 'Entrée' && m.categorie === 'Autre sortie' && /retour.*avoir|avoir.*client/i.test(m.libelle || ''))
+        store.maj('Mouvements', 'id', m.id, { categorie: 'Retour avoir client' });
+    });
     var vu = {};
     store.lire('Recettes').forEach(function (r) {
       var k = r.date + '|' + r.session;
@@ -693,7 +708,7 @@ function creerPharmacie(store, outils) {
     });
     if (store.lire('Parametres').some(function (x) { return x.cle === 'miseANiveau'; })) store.maj('Parametres', 'cle', 'miseANiveau', { valeur: PH_VERSION });
     else store.ajouter('Parametres', { cle: 'miseANiveau', valeur: PH_VERSION });
-    journaliser(null, 'Mise à niveau ' + PH_VERSION, 'doublons de caisse transformés en contrôles, sorties rattachées aux caisses');
+    journaliser(null, 'Mise à niveau ' + PH_VERSION, 'doublons de caisse transformés en contrôles, sorties rattachées aux caisses, tickets à annuler mis pour mémoire');
   }
 
   api.supprimerRecette = function (jeton, rid) {
@@ -958,7 +973,7 @@ function creerPharmacie(store, outils) {
       ajouter('caisse', r.date, Number(r.sortiesCaisse || 0));
     });
     store.lire('Mouvements').forEach(function (m) {
-      ajouter(compteMouvement(m), m.date, (m.sens === 'Entrée' ? 1 : -1) * Number(m.montant || 0));
+      if (!phPourMemoire(m)) ajouter(compteMouvement(m), m.date, (m.sens === 'Entrée' ? 1 : -1) * Number(m.montant || 0));
     });
     transfertsValides().forEach(function (t) {
       ajouter(t.de, t.date, -(Number(t.montant || 0) + Number(t.frais || 0)));
@@ -1181,6 +1196,7 @@ function creerPharmacie(store, outils) {
     mouvements.forEach(function (x) {
       var j = jour(x.date), v = Number(x.montant || 0);
       if (x.sens === 'Entrée') { j.entrees += v; return; }
+      if (phPourMemoire(x)) return;
       j.sorties += v;
       parCategorie[x.categorie] = (parCategorie[x.categorie] || 0) + v;
       if (x.fournisseur) parFournisseur[x.fournisseur] = (parFournisseur[x.fournisseur] || 0) + v;
