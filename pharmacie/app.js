@@ -153,6 +153,28 @@
   /* ================================================================== */
   var S = { session: null, d: null, onglet: 'accueil', dateCaisse: null, dateOps: null, mois: null, journee: {}, bilan: null };
   try { S.session = JSON.parse(localStorage.getItem(CLE_SESSION) || 'null'); } catch (e) {}
+  /* Identité de ce téléphone (clé secrète gardée ici) : sert aux « téléphones autorisés » */
+  function cleAppareil() {
+    var k = 'pharmacie_appareil', v = '';
+    try { v = localStorage.getItem(k) || ''; } catch (e) {}
+    if (!v) {
+      var a = new Uint8Array(24);
+      try { crypto.getRandomValues(a); } catch (e) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); }
+      v = Array.prototype.map.call(a, function (b) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
+      try { localStorage.setItem(k, v); } catch (e) {}
+    }
+    return v;
+  }
+  function nomAppareil() {
+    var ua = navigator.userAgent || '';
+    var modele = (/;\s*([^;)]+?)\s+Build\//.exec(ua) || [])[1];
+    if (/iPhone/.test(ua)) return 'iPhone';
+    if (/iPad/.test(ua)) return 'iPad';
+    if (/Android/.test(ua)) return 'Android' + (modele && modele !== 'K' ? ' ' + modele : '');
+    if (/Windows/.test(ua)) return 'Ordinateur Windows';
+    if (/Mac OS/.test(ua)) return 'Mac';
+    return 'Téléphone';
+  }
   function garderSession(s) { S.session = s; try { localStorage.setItem(CLE_SESSION, JSON.stringify(s)); } catch (e) {} }
   function oublierSession() { S.session = null; S.d = null; try { localStorage.removeItem(CLE_SESSION); } catch (e) {} }
   function jeton() { return S.session && S.session.jeton; }
@@ -178,7 +200,8 @@
     if (jeton()) {
       appel('charger', jeton()).then(function (d) {
         S.d = d;
-        if (d.pinAChanger) return ecranNouveauCode(null);
+        if (d.pinAChanger) return ecranNouveauCode(null, d.longueurCode);
+        if (d.codeTropCourt) return ecranAncienCode(d.longueurCode);
         ouvrirApp();
       }, function (e) {
         if (!S.session) return; // déjà renvoyé vers les profils
@@ -202,11 +225,11 @@
     });
   }
 
-  /** Clavier à 4 chiffres réutilisable. */
-  function clavier(conteneur, titre, sousTitre, surCode, retour) {
-    var code = '';
+  /** Clavier à 4 (ou 6) chiffres réutilisable. */
+  function clavier(conteneur, titre, sousTitre, surCode, retour, longueur) {
+    var code = '', L = longueur || 4;
     conteneur.innerHTML = '<div class="ecran-centre">' + titre + '<p class="sous-titre">' + esc(sousTitre) + '</p>' +
-      '<div class="pin-points">' + '<span></span>'.repeat(4) + '</div><div class="pin-erreur" id="pinErr"></div>' +
+      '<div class="pin-points">' + '<span></span>'.repeat(L) + '</div><div class="pin-erreur" id="pinErr"></div>' +
       '<div class="clavier">' + [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function (n) { return '<button data-n="' + n + '">' + n + '</button>'; }).join('') +
       '<button class="vide" tabindex="-1"></button><button data-n="0">0</button><button class="effacer" data-n="x" aria-label="Effacer">⌫</button></div>' +
       (retour ? '<button class="lien" id="pinRetour" style="margin-top:14px">← Changer de profil</button>' : '') + '</div>';
@@ -216,9 +239,9 @@
     function touche(n) {
       if (bloque) return;
       if (n === 'x') code = code.slice(0, -1);
-      else if (code.length < 4) code += n;
+      else if (code.length < L) code += n;
       maj();
-      if (code.length === 4) {
+      if (code.length === L) {
         bloque = true;
         var c = code;
         Promise.resolve(surCode(c)).then(function (garder) {
@@ -238,33 +261,62 @@
     if (retour) el('pinRetour').onclick = retour;
   }
 
+  var ERR_APPAREIL = '[APPAREIL] ';
   function ecranCode(u, p) {
-    clavier(racine, avatar(u, 'grand') + '<h1 class="titre-app">' + esc(u.nom) + '</h1>', 'Entrez votre code à 4 chiffres', function (code) {
-      return appel('connexion', u.id, code).then(function (r) {
-        garderSession({ jeton: r.jeton, user: r.user });
-        if (r.pinAChanger) { ecranNouveauCode(code); return true; }
-        demarrer();
-        return true;
-      });
-    }, function () { ecranProfils(p); });
+    var L = u.chiffres || 4;
+    clavier(racine, avatar(u, 'grand') + '<h1 class="titre-app">' + esc(u.nom) + '</h1>', 'Entrez votre code à ' + L + ' chiffres', function (code) {
+      return seConnecter(u, p, code, '');
+    }, function () { ecranProfils(p); }, L);
+  }
+  function seConnecter(u, p, code, codeAjout) {
+    return appel('connexion', u.id, code, cleAppareil(), codeAjout, nomAppareil()).then(function (r) {
+      garderSession({ jeton: r.jeton, user: r.user });
+      if (r.pinAChanger) { ecranNouveauCode(code, r.longueurCode); return true; }
+      demarrer();
+      return true;
+    }, function (e) {
+      var m = (e && e.message) || '';
+      if (m.indexOf(ERR_APPAREIL) === 0) {
+        if (!codeAjout) { ecranCodeAjout(u, p, code); return true; }
+        throw new Error(m.slice(ERR_APPAREIL.length));
+      }
+      throw e;
+    });
+  }
+  /** Téléphone pas encore autorisé pour ce profil : on demande le code d'ajout. */
+  function ecranCodeAjout(u, p, code) {
+    clavier(racine, avatar(u, 'grand') + '<h1 class="titre-app">Nouveau téléphone</h1>' +
+      '<p class="petit" style="max-width:340px;margin:0 auto 6px">Ce téléphone n\'est pas encore autorisé pour le profil <b>' + esc(u.nom) + '</b>.<br>' +
+      'Sur un téléphone déjà autorisé : <b>Plus › Mes téléphones › Ajouter un téléphone</b>, puis tapez ici le code affiché.</p>',
+      'Code d\'ajout (6 chiffres)', function (c) {
+        return seConnecter(u, p, code, c);
+      }, function () { ecranProfils(p); }, 6);
   }
 
-  function ecranNouveauCode(ancien) {
-    var premier = null;
+  function ecranNouveauCode(ancien, longueur) {
+    var premier = null, L = longueur || 4;
     function etape1() {
       clavier(racine, '<div class="logo">' + LOGO + '</div><h1 class="titre-app">Votre code personnel</h1>',
-        'Choisissez un code secret à 4 chiffres. Ne le donnez à personne.', function (c) {
-          if (c === '0000' || /^(\d)\1+$/.test(c) || '0123456789'.indexOf(c) !== -1) throw new Error('Code trop facile. Choisissez-en un autre.');
+        'Choisissez un code secret à ' + L + ' chiffres. Ne le donnez à personne.' + (L === 6 ? ' (Profil protégé : 6 chiffres obligatoires.)' : ''), function (c) {
+          if (/^0+$/.test(c) || /^(\d)\1+$/.test(c) || '01234567890'.indexOf(c) !== -1 || '09876543210'.indexOf(c) !== -1 ||
+            (L === 6 && c.slice(0, 3) === c.slice(3))) throw new Error('Code trop facile. Choisissez-en un autre.');
           premier = c; etape2(); return true;
-        }, ancien == null ? null : null);
+        }, null, L);
     }
     function etape2() {
       clavier(racine, '<div class="logo">' + LOGO + '</div><h1 class="titre-app">Confirmez le code</h1>', 'Tapez le même code une deuxième fois.', function (c) {
         if (c !== premier) { setTimeout(etape1, 900); throw new Error('Les deux codes sont différents. On recommence.'); }
         return appel('changerPin', jeton(), ancien == null ? '0000' : ancien, c).then(function () { toast('Code enregistré ✓'); demarrer(); return true; });
-      });
+      }, null, L);
     }
     etape1();
+  }
+  /** Profil protégé qui a encore un code à 4 chiffres : on demande l'ancien, puis un nouveau à 6 chiffres. */
+  function ecranAncienCode(longueur) {
+    clavier(racine, '<div class="logo">' + LOGO + '</div><h1 class="titre-app">Nouveau code à ' + longueur + ' chiffres</h1>',
+      'Votre profil est protégé. Tapez d\'abord votre code actuel (4 chiffres).', function (c) {
+        ecranNouveauCode(c, longueur); return true;
+      }, null, 4);
   }
 
   function deconnexion() {
@@ -329,6 +381,14 @@
     var h = new Date().getHours();
     var html = '<div class="salut"><h1>' + (h < 18 ? 'Bonjour' : 'Bonsoir') + ' ' + esc(u.nom.split(' ')[0]) + '</h1><p>' + esc(dateLongue(d.aujourdhui)) + '</p></div>';
     html += blocRemplacements();
+    if (d.alertes && d.alertes.length) {
+      html += '<div class="carte" style="border-color:var(--rouge);background:var(--rouge-clair, #FBE9E7)"><div class="carte-titre"><h2>⚠ Sécurité</h2>' +
+        '<button class="btn petit contour" data-act="alertesVues">J\'ai vu</button></div><ul class="liste">' + d.alertes.map(function (a) {
+          return '<li><div class="corps"><div class="ligne1"><span>' + esc(a.type) + (a.userId !== u.id ? ' — ' + esc(a.nom) : '') + '</span>' +
+            '<span class="petit doux num">' + esc(dateCourte(a.quand)) + ' ' + esc(heure(a.quand)) + '</span></div>' +
+            (a.details ? '<div class="ligne2">' + esc(a.details) + '</div>' : '') + '</div></li>';
+        }).join('') + '</ul></div>';
+    }
     if (d.aConfirmer && d.aConfirmer.length) {
       html += '<div class="carte" style="border-color:#BFD5F0;background:var(--bleu-clair)"><div class="carte-titre"><h2>' + d.aConfirmer.length +
         ' versement' + (d.aConfirmer.length > 1 ? 's' : '') + ' à confirmer</h2><button class="btn petit" data-act="aller" data-onglet="comptes">Voir</button></div>' +
@@ -360,7 +420,7 @@
   };
 
   function resumeJour(j) {
-    function saisie(sess) { return j.recettes.filter(function (r) { return r.session === sess; }); }
+    function saisie(sess) { return j.recettes.filter(function (r) { return r.session === sess && !r.controleDe; }); }
     if (!j.totaux) {
       // caissière : seulement l'état des caisses
       return '<div class="carte"><h2>Caisses d\'aujourd\'hui</h2><ul class="liste">' + S.d.listes.sessions.map(function (s) {
@@ -381,7 +441,9 @@
         return ch('Caisse du ' + s.toLowerCase(), n ? F(t.parSession[s]) : '<span class="doux" style="font-size:.9rem;font-weight:500">pas encore saisie</span>');
       }).join('') +
       ch('Sorties', F(t.sorties)) + ch('Entrées', F(t.entrees)) +
-      '</div>' + (t.ecart ? '<p class="petit" style="margin:10px 0 0;color:' + (t.ecart < 0 ? 'var(--rouge)' : 'var(--doux)') + '">Écart de caisse cumulé : <b class="num">' + Fsigne(t.ecart) + '</b></p>' : '') + '</div>';
+      '</div>' + (j.anomalies ? '<p class="petit" style="margin:10px 0 0;color:var(--rouge)"><b>⚠ ' + j.anomalies + ' caisse' + (j.anomalies > 1 ? 's' : '') +
+        ' avec des montants différents entre la caissière et le contrôle</b> — voir l\'onglet Caisse.</p>' : '') +
+      (t.ecart ? '<p class="petit" style="margin:10px 0 0;color:' + (t.ecart < 0 ? 'var(--rouge)' : 'var(--doux)') + '">Écart de caisse cumulé : <b class="num">' + Fsigne(t.ecart) + '</b></p>' : '') + '</div>';
   }
 
   function blocRemplacements() {
@@ -432,20 +494,45 @@
           '<div class="chiffre fort"><div class="l">Recettes du jour</div><div class="v num">' + F(j.totaux.recettes) + '</div></div>' +
           '<div class="chiffre' + (j.totaux.ecart < 0 ? ' rouge' : '') + '"><div class="l">Écart (vs logiciel)</div><div class="v num">' + Fsigne(j.totaux.ecart) + '</div></div></div></div>';
       }
-      html += j.recettes.length ? j.recettes.map(carteRecette).join('') : '<div class="carte"><p class="vide-msg">Aucune caisse saisie pour ce jour.</p></div>';
+      var principales = j.recettes.filter(function (r) { return !r.controleDe; });
+      html += principales.length ? principales.map(function (r) {
+        return carteRecette(r, j.recettes.filter(function (x) { return x.controleDe === r.id; }));
+      }).join('') : '<div class="carte"><p class="vide-msg">Aucune caisse saisie pour ce jour.</p></div>';
       el('listeCaisse').innerHTML = html;
       lierActions(el('listeCaisse'));
     }).catch(erreur);
   };
 
-  function carteRecette(r) {
+  function blocControles(r, controles) {
+    if (!controles || !controles.length) return '';
+    var an = r.anomalies || [];
+    var html = '<div class="' + (an.length ? 'ecart ko' : 'ecart ok') + '" style="margin:10px 0 0;display:block">';
+    if (!an.length) {
+      html += 'Contrôle par ' + controles.map(function (c) { return esc(c.saisiPar); }).join(', ') + ' : mêmes montants ✓';
+    } else {
+      html += '<b>⚠ Anomalie</b> : les montants ne sont pas les mêmes<br>' + an.map(function (a) {
+        return esc(a.nom) + ' : <b class="num">' + F(a.caisse) + '</b> (' + esc(r.saisiPar) + ') / <b class="num">' + F(a.controle) + '</b> (' + esc(a.par) + ')';
+      }).join('<br>');
+    }
+    html += '</div>';
+    html += controles.map(function (c) {
+      var btns = c.modifiable ? ' <button class="btn petit contour" data-act="modifierCaisse" data-id="' + esc(c.id) + '">Modifier</button>' +
+        ' <button class="btn petit danger" data-act="supprimerCaisse" data-id="' + esc(c.id) + '">Supprimer</button>' : '';
+      return '<p class="petit doux" style="margin:8px 0 0">Recomptage de ' + esc(c.saisiPar) + ' à ' + esc(heure(c.saisiLe)) +
+        ' : <span class="num">' + F(c.total) + '</span> (non compté dans les recettes)' + btns + '</p>';
+    }).join('');
+    return html;
+  }
+
+  function carteRecette(r, controles) {
     if (r.masque) {
       return '<div class="carte"><div class="carte-titre"><h2>Caisse du ' + esc(r.session.toLowerCase()) + '</h2><span class="puce">Saisie ✓</span></div>' +
         '<p class="petit doux" style="margin:0">Saisie par ' + esc(r.saisiPar) + '</p></div>';
     }
     var det = S.d.listes.encaissements.filter(function (e) { return Number(r[e.cle]); }).map(function (e) {
       return '<span class="k">' + esc(e.nom) + '</span><span class="num droite">' + F(r[e.cle]) + '</span>';
-    }).join('') + (Number(r.sortiesCaisse) ? '<span class="k">Sorties de sa caisse</span><span class="num droite">' + F(r.sortiesCaisse) + '</span>' : '');
+    }).join('') + (Number(r.sortiesCaisse) ? '<span class="k">Sorties de sa caisse</span><span class="num droite">' + F(r.sortiesCaisse) + '</span>' : '') +
+      (Number(r.ticketsAnnules) ? '<span class="k doux">Tickets à annuler (non comptés)</span><span class="num droite doux">' + F(r.ticketsAnnules) + '</span>' : '');
     var ecart = '';
     if (r.logiciel !== '' && r.logiciel != null) {
       var ec = Number(r.ecart || 0);
@@ -458,7 +545,7 @@
     var btnLogiciel = peut('tresorerie') ? '<button class="btn petit' + (r.logiciel !== '' && r.logiciel != null ? ' contour' : '') + '" data-act="logicielCaisse" data-id="' + esc(r.id) + '">' +
       (r.logiciel !== '' && r.logiciel != null ? 'Corriger le chiffre du logiciel' : 'Saisir le chiffre du logiciel') + '</button>' : '';
     return '<div class="carte"><div class="carte-titre"><h2>Caisse du ' + esc(r.session.toLowerCase()) + ' · ' + esc(r.saisiPar) + '</h2><b class="num" style="font-size:1.15rem">' + F(r.total) + '</b></div>' +
-      '<div class="detail">' + det + '</div>' + ecart +
+      '<div class="detail">' + det + '</div>' + ecart + blocControles(r, controles) +
       (r.observation ? '<p class="petit" style="margin:10px 0 0">« ' + esc(r.observation) + ' »</p>' : '') +
       '<p class="petit doux" style="margin:10px 0 0">Saisie par ' + esc(r.saisiPar) + ' à ' + esc(heure(r.saisiLe)) +
       (r.modifiePar ? ' · modifiée par ' + esc(r.modifiePar) + ' le ' + esc(dateCourte(r.modifieLe)) + ' à ' + esc(heure(r.modifieLe)) : '') + '</p>' +
@@ -492,7 +579,8 @@
       '<div id="cSortiesDet" class="petit doux" style="padding:0 0 8px"></div></div>' +
       '<div class="total-bloc"><span>Total vendu</span><span class="num" id="cTotal">0 F</span></div>' +
       '<p class="petit doux" style="margin:-4px 2px 12px">Total vendu = versement + Orange Money + MoMo + … + sorties faites dans sa caisse. ' +
-      'Les sorties se saisissent dans « Sorties » (l\'argent sort de : Caisse, matin ou soir) ; elles s\'ajoutent ici toutes seules.</p>' +
+      'Les sorties se saisissent dans « Sorties » (l\'argent sort de : Caisse, matin ou soir) ; elles s\'ajoutent ici toutes seules.' +
+      (r.controleDe || peut('tresorerie') ? ' Si la caisse de cette séance est déjà saisie par la caissière, cette saisie sert de <b>contrôle</b> : elle n\'est pas comptée deux fois.' : '') + '</p>' +
       (peut('tresorerie') ? '<div class="champ"><label for="cLogiciel">Chiffre indiqué par le logiciel / ticket Z</label><input id="cLogiciel" inputmode="numeric" placeholder="Facultatif" value="' +
       (r.logiciel !== '' && r.logiciel != null ? formatSaisie(r.logiciel) : '') + '"><div class="aide">Pour calculer automatiquement le manque ou l\'excédent.</div></div>' :
       '<p class="petit doux" style="margin:0 2px 12px">Le chiffre du logiciel sera saisi par la caissière principale.</p>') +
@@ -504,7 +592,7 @@
       v.querySelectorAll('#segSession button').forEach(function (b) {
         b.onclick = function () { sess = b.dataset.v; v.querySelectorAll('#segSession button').forEach(function (x) { x.classList.toggle('actif', x === b); }); calc(); };
       });
-      var proprietaire = r.saisiParId || S.d.user.id, sortiesJour = null;
+      var sortiesJour = null;
       function chargerSorties() {
         var d = v.querySelector('#cDate').value;
         sortiesJour = null; calc();
@@ -518,7 +606,7 @@
       function calc() {
         var t = 0;
         v.querySelectorAll('[data-m]').forEach(function (i) { t += Number(lireMontant(i.value) || 0); });
-        var mes = (sortiesJour || []).filter(function (m) { return m.session === sess && m.saisiParId === proprietaire; });
+        var mes = (sortiesJour || []).filter(function (m) { return m.session === sess; });
         var so = mes.reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
         v.querySelector('#cSorties').textContent = sortiesJour ? F(so) : '…';
         v.querySelector('#cSortiesDet').innerHTML = mes.length ? mes.map(function (m) {
@@ -549,10 +637,11 @@
           logiciel: cl ? lireMontant(cl.value) : '' };
         v.querySelectorAll('[data-m]').forEach(function (i) { o[i.dataset.m] = lireMontant(i.value); });
         var deja = S.journee[o.date] && S.journee[o.date].recettes.filter(function (x) { return x.session === o.session && x.id !== o.id; });
-        if (deja && deja.length && !confirm('Une caisse du ' + o.session.toLowerCase() + ' existe déjà pour ce jour (saisie par ' + deja[0].saisiPar + '). En ajouter une autre ?')) return;
+        if (deja && deja.length && !peut('tresorerie') && !confirm('Une caisse du ' + o.session.toLowerCase() + ' existe déjà pour ce jour (saisie par ' + deja[0].saisiPar +
+          '). Votre saisie servira de contrôle et ne sera pas comptée deux fois. Continuer ?')) return;
         var btn = f.querySelector('[type=submit]'); btn.disabled = true;
-        appel('enregistrerRecette', jeton(), o).then(function () {
-          fermerFeuille(); toast('Caisse enregistrée ✓');
+        appel('enregistrerRecette', jeton(), o).then(function (x) {
+          fermerFeuille(); toast(x && x.controle ? 'Contrôle enregistré ✓ (non compté deux fois)' : 'Caisse enregistrée ✓');
           S.dateCaisse = o.date;
           if (S.onglet === 'caisse' || S.onglet === 'accueil') afficher(S.onglet);
         }, function (e) { btn.disabled = false; erreur(e); });
@@ -589,7 +678,9 @@
   function listeMouvements(l, vide) {
     if (!l.length) return '<p class="vide-msg">' + vide + '</p>';
     return '<ul class="liste">' + l.map(function (x) {
-      return '<li><div class="corps"><div class="ligne1"><span>' + esc(x.fournisseur || x.categorie) + '</span><span class="num">' + F(x.montant) + '</span></div>' +
+      var memo = S.d.listes.sorties.some(function (c) { return c.pourMemoire && c.nom === x.categorie; }) && x.sens !== 'Entrée';
+      return '<li><div class="corps"><div class="ligne1"><span>' + esc(x.fournisseur || x.categorie) + (memo ? ' <span class="puce neutre">pour mémoire</span>' : '') +
+        '</span><span class="num"' + (memo ? ' style="text-decoration:line-through;opacity:.6"' : '') + '>' + F(x.montant) + '</span></div>' +
         '<div class="ligne2">' + (x.fournisseur ? esc(x.categorie) + ' · ' : '') + esc(x.compte ? nomCompte(x.compte) + (x.compte === 'banque' ? ' (' + x.mode.toLowerCase() + ')' : '') + (x.session && x.compte === 'caisse' ? ' du ' + x.session.toLowerCase() + ' · ' + (x.saisiPar || '') : '') : x.mode) +
         (x.reference ? ' · N° ' + esc(x.reference) : '') + (x.rapproche === 'oui' ? ' · <span class="puce">Passé en banque</span>' : '') +
         (x.libelle ? '<br>' + esc(x.libelle) : '') + '<br>Par ' + esc(x.saisiPar) + ' à ' + esc(heure(x.saisiLe)) +
@@ -637,7 +728,7 @@
       }).join('') + '</select></div>' +
       '<div class="champ" id="zSeance"><label>De quelle caisse ?</label><div class="segment" id="segSeance">' + L.sessions.map(function (x) {
         return '<button type="button" data-v="' + x + '">Caisse du ' + x.toLowerCase() + '</button>'; }).join('') + '</div>' +
-        '<div class="aide">Cette sortie compte dans la caisse de ' + esc(m.saisiPar || S.d.user.nom) + ' (elle s\'ajoute à ce qu\'elle a vendu).</div></div>' +
+        '<div class="aide">Cette sortie compte dans la caisse de cette séance (elle s\'ajoute à ce que la caissière a vendu).</div></div>' +
       '<div class="champ" id="zBanque"><label for="oMode">Payé par</label><div class="segment" id="segMode"><button type="button" data-v="Chèque">Chèque</button><button type="button" data-v="Virement">Virement</button></div></div>' +
       '<div class="champ" id="zRef"><label for="oRef" id="lRef">N° facture / BL</label><input id="oRef" value="' + esc(m.reference || '') + '" placeholder="Facultatif"></div>' +
       '<div class="champ"><label for="oLib">Détail</label><input id="oLib" value="' + esc(m.libelle || '') + '" placeholder="Ex. : facture de novembre, achat de sachets…"></div>' +
@@ -1062,6 +1153,7 @@
     if (peut('equipe')) items.push(['equipe', 'equipe', 'Équipe et accès', S.d.equipe.length + ' profils']);
     if (peut('equipe')) items.push(['nomPharmacie', 'nom', 'Nom de la pharmacie', S.d.nomPharmacie]);
     if (peut('journal')) items.push(['journal', 'journal', 'Journal d\'activité', 'Qui a fait quoi']);
+    if (S.d.user.sensible) items.push(['mesTelephones', 'cle', 'Mes téléphones', 'Téléphones autorisés pour mon profil']);
     items.push(['monCode', 'cle', 'Changer mon code', '']);
     items.push(['deconnexion', 'sortir', 'Se déconnecter', '']);
     el('vue').innerHTML = '<div class="carte" style="display:flex;gap:12px;align-items:center">' + avatar(S.d.user, 'grand') + '<div><h2>' + esc(S.d.user.nom) +
@@ -1128,7 +1220,7 @@
     appel('equipe', jeton()).then(function (l) {
       var html = '<button class="btn bloc" data-e="ajouter" style="margin-bottom:14px">+ Ajouter un profil</button><div class="carte"><ul class="liste">' + l.map(function (u) {
         return '<li style="cursor:pointer;align-items:center" data-uid="' + esc(u.id) + '">' + avatar(u) + '<div class="corps"><div class="ligne1"><span>' + esc(u.nom) + '</span>' +
-          (!u.actif ? '<span class="puce neutre">Désactivé</span>' : u.pinAChanger ? '<span class="puce attente">Code 0000</span>' : '') + '</div><div class="ligne2">' + esc(u.roleNom) + '</div></div><span class="doux">›</span></li>';
+          (!u.actif ? '<span class="puce neutre">Désactivé</span>' : u.bloque ? '<span class="puce refus">Bloqué</span>' : u.pinAChanger ? '<span class="puce attente">Code 0000</span>' : '') + '</div><div class="ligne2">' + esc(u.roleNom) + '</div></div><span class="doux">›</span></li>';
       }).join('') + '</ul></div><p class="petit doux">Un nouveau profil (ou un code réinitialisé) se connecte avec le code <b>0000</b>, puis choisit son propre code.</p>' +
         '<div class="carte petit"><b>Qui peut faire quoi</b><br><br><b>Gérant(e)</b> : tout (bilan, comptes et banque, rapprochement, validation des demandes, équipe, journal).<br>' +
         '<b>Caissière principale</b> : caisses, sorties et entrées (y compris chèques), fournisseurs, reçoit les versements des caissières, retraits Orange Money / MTN, verse à la gérante.<br>' +
@@ -1146,10 +1238,27 @@
       '<div class="champ"><label for="uRole">Rôle</label><select id="uRole">' + S.d.listes.roles.map(function (r) { return '<option value="' + r.cle + '"' + (r.cle === u.role ? ' selected' : '') + '>' + esc(r.nom) + '</option>'; }).join('') + '</select></div>' +
       (u.id ? '<label class="case"><input type="checkbox" id="uActif"' + (u.actif ? ' checked' : '') + '> Accès actif (décocher pour un départ)</label>' : '') +
       '<button class="btn bloc" type="submit" style="margin-top:10px">Enregistrer</button>' +
-      (u.id ? '<button class="btn bloc danger" type="button" id="uReset" style="margin-top:8px">Réinitialiser son code (0000)</button>' : '') +
+      (u.id ? '<button class="btn bloc danger" type="button" id="uReset" style="margin-top:8px">Réinitialiser son code (0000) et le débloquer</button>' : '') +
+      (u.id && u.sensible ? '<div class="section-titre">Téléphones autorisés</div><div id="uTel" class="carte"><p class="vide-msg">Chargement…</p></div>' : '') +
       '<button class="btn bloc contour" type="button" id="uRetour" style="margin-top:8px">Retour à l\'équipe</button></form>';
     ouvrirFeuille(u.id ? 'Modifier le profil' : 'Nouveau profil', html, function (v) {
       v.querySelector('#uRetour').onclick = feuilleEquipe;
+      var zt = v.querySelector('#uTel');
+      function telephones() {
+        appel('appareilsProfil', jeton(), u.id).then(function (l) {
+          zt.innerHTML = l.length ? '<ul class="liste">' + l.map(function (a) {
+            return '<li><div class="corps"><div class="ligne1"><span>' + esc(a.nom) + '</span><button class="btn petit danger" type="button" data-ret="' + esc(a.id) + '">Retirer</button></div>' +
+              '<div class="ligne2">Autorisé le ' + esc(dateCourte(a.ajouteLe)) + ' · utilisé le ' + esc(dateCourte(a.dernierUsage)) + '</div></div></li>';
+          }).join('') + '</ul>' : '<p class="vide-msg">Aucun téléphone : le prochain téléphone qui se connecte avec le bon code sera autorisé.</p>';
+          zt.querySelectorAll('[data-ret]').forEach(function (b) {
+            b.onclick = function () {
+              if (!confirm('Retirer ce téléphone du profil de ' + u.nom + ' ?')) return;
+              appel('retirerAppareil', jeton(), b.dataset.ret).then(function () { toast('Téléphone retiré ✓'); telephones(); }, erreur);
+            };
+          });
+        }).catch(function (e) { zt.innerHTML = '<p class="vide-msg">' + esc(e.message) + '</p>'; });
+      }
+      if (zt) telephones();
       if (u.id) v.querySelector('#uReset').onclick = function () {
         if (!confirm('Remettre le code de ' + u.nom + ' à 0000 ? Il/elle devra en choisir un nouveau.')) return;
         appel('reinitialiserPin', jeton(), u.id).then(function () { toast('Code remis à 0000 ✓'); feuilleEquipe(); }, erreur);
@@ -1173,10 +1282,42 @@
     }).catch(erreur);
   }
 
+  function feuilleTelephones() {
+    appel('mesAppareils', jeton(), cleAppareil()).then(function (l) {
+      var html = '<p class="petit">Votre profil ne s\'ouvre <b>que</b> sur ces téléphones, même avec le bon code.</p><div class="carte"><ul class="liste">' + l.map(function (a) {
+        return '<li><div class="corps"><div class="ligne1"><span>' + esc(a.nom) + '</span>' + (a.ceTelephone ? '<span class="puce">Ce téléphone</span>' : '') + '</div>' +
+          '<div class="ligne2">Autorisé le ' + esc(dateCourte(a.ajouteLe)) + ' · utilisé le ' + esc(dateCourte(a.dernierUsage)) + ' à ' + esc(heure(a.dernierUsage)) + '</div>' +
+          '<div class="actions"><button class="btn petit danger" data-retirer="' + esc(a.id) + '">Retirer</button></div></div></li>';
+      }).join('') + '</ul></div>' +
+        '<button class="btn bloc" id="tAjout">+ Ajouter un téléphone</button><div id="tCode"></div>' +
+        '<p class="petit doux">Téléphone perdu ou volé : retirez-le ici tout de suite.</p>';
+      ouvrirFeuille('Mes téléphones', html, function (v) {
+        v.querySelector('#tAjout').onclick = function () {
+          appel('codeAjoutAppareil', jeton()).then(function (x) {
+            v.querySelector('#tCode').innerHTML = '<div class="carte" style="text-align:center;margin-top:12px"><p class="petit" style="margin:0">Sur le nouveau téléphone, ouvrez l\'application, touchez votre nom, tapez votre code, puis ce code d\'ajout :</p>' +
+              '<p class="num" style="font-size:2rem;font-weight:800;letter-spacing:.2em;margin:10px 0">' + esc(x.code) + '</p>' +
+              '<p class="petit doux" style="margin:0">Valable jusqu\'à ' + esc(heure(x.expire)) + ', une seule fois. Ne le donnez à personne d\'autre.</p></div>';
+          }, erreur);
+        };
+        v.querySelectorAll('[data-retirer]').forEach(function (b) {
+          b.onclick = function () {
+            var a = l.filter(function (x) { return x.id === b.dataset.retirer; })[0];
+            if (!confirm('Retirer « ' + a.nom + ' » ?' + (a.ceTelephone ? '\nC\'est CE téléphone : vous serez déconnecté(e) et il faudra un code d\'ajout pour revenir.' : ''))) return;
+            appel('retirerAppareil', jeton(), a.id).then(function () {
+              toast('Téléphone retiré ✓');
+              if (a.ceTelephone) { fermerFeuille(); oublierSession(); demarrer(); } else feuilleTelephones();
+            }, erreur);
+          };
+        });
+      });
+    }).catch(erreur);
+  }
+
   function formMonCode() {
-    var html = '<form id="fP" autocomplete="off"><div class="champ"><label for="pA">Code actuel</label><input id="pA" type="password" inputmode="numeric" maxlength="4" required></div>' +
-      '<div class="champ"><label for="pN">Nouveau code (4 chiffres)</label><input id="pN" type="password" inputmode="numeric" maxlength="4" required></div>' +
-      '<div class="champ"><label for="pC">Confirmer le nouveau code</label><input id="pC" type="password" inputmode="numeric" maxlength="4" required></div>' +
+    var L = S.d.longueurCode || 4, A = S.d.user.chiffres || 4;
+    var html = '<form id="fP" autocomplete="off"><div class="champ"><label for="pA">Code actuel</label><input id="pA" type="password" inputmode="numeric" maxlength="' + A + '" required></div>' +
+      '<div class="champ"><label for="pN">Nouveau code (' + L + ' chiffres)</label><input id="pN" type="password" inputmode="numeric" maxlength="' + L + '" required></div>' +
+      '<div class="champ"><label for="pC">Confirmer le nouveau code</label><input id="pC" type="password" inputmode="numeric" maxlength="' + L + '" required></div>' +
       '<button class="btn bloc" type="submit">Changer mon code</button></form>';
     ouvrirFeuille('Changer mon code', html, function (v) {
       v.querySelector('#fP').onsubmit = function (ev) {
@@ -1272,7 +1413,9 @@
     journal: feuilleJournal,
     monCode: formMonCode,
     nomPharmacie: formNomPharmacie,
-    deconnexion: function () { if (confirm('Se déconnecter ?')) deconnexion(); }
+    deconnexion: function () { if (confirm('Se déconnecter ?')) deconnexion(); },
+    mesTelephones: function () { feuilleTelephones(); },
+    alertesVues: function () { appel('alertesVues', jeton()).then(function () { S.d.alertes = []; afficher('accueil'); }, erreur); }
   };
 
   function lierActions(zone) {

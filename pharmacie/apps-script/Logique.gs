@@ -9,7 +9,7 @@
  * Pour changer une liste (catégories de sorties, modes de paiement…), c'est ici.
  */
 
-var PH_VERSION = '1.3';
+var PH_VERSION = '1.6';
 
 /* ------------------------------------------------------------------ */
 /* Rôles et droits                                                     */
@@ -85,8 +85,14 @@ var PH_CATEGORIES_SORTIE = [
   { nom: 'Fournitures de bureau' },
   { nom: 'Réparations / maintenance' },
   { nom: 'Frais bancaires' },
+  { nom: 'Retour avoir client' },
+  // ticket enregistré dans le logiciel mais pas encaissé : il est déjà retiré du chiffre du logiciel,
+  // ce n'est PAS de l'argent qui sort. Noté pour mémoire, il n'entre dans aucun calcul.
+  { nom: 'Tickets à annuler', pourMemoire: true },
   { nom: 'Autre sortie' }
 ];
+var PH_CATEGORIES_MEMOIRE = PH_CATEGORIES_SORTIE.filter(function (c) { return c.pourMemoire; }).map(function (c) { return c.nom; });
+function phPourMemoire(m) { return m.sens !== 'Entrée' && PH_CATEGORIES_MEMOIRE.indexOf(m.categorie) !== -1; }
 var PH_CATEGORIE_FRAIS = 'Frais de retrait / transfert';
 
 var PH_CATEGORIES_ENTREE = [
@@ -115,12 +121,20 @@ var PH_T = { ATTENTE: 'En attente', CONFIRME: 'Confirmé', REFUSE: 'Refusé', AN
 /* Tableaux (onglets du Google Sheet) et leurs colonnes                */
 /* ------------------------------------------------------------------ */
 var PH_TABLES = {
-  Utilisateurs: ['id', 'nom', 'role', 'pinHash', 'pinAChanger', 'actif', 'essais', 'bloqueJusqua', 'creeLe'],
-  Sessions:     ['jeton', 'userId', 'expire'],
+  Utilisateurs: ['id', 'nom', 'role', 'pinHash', 'pinAChanger', 'actif', 'essais', 'bloqueJusqua', 'creeLe',
+                 'pinChiffres', 'blocages'],
+  Sessions:     ['jeton', 'userId', 'expire', 'appareil'],
+  // téléphones autorisés pour les profils sensibles (gérante, caissière principale)
+  Appareils:    ['id', 'userId', 'nom', 'cleHash', 'ajouteLe', 'dernierUsage'],
+  CodesAjout:   ['userId', 'codeHash', 'expire'],
+  // alertes de sécurité (codes faux, téléphone non autorisé…)
+  Alertes:      ['id', 'userId', 'nom', 'quand', 'type', 'details', 'vuPar'],
   Recettes:     ['id', 'date', 'session', 'especes', 'orangeMoney', 'mtnMomo', 'carte', 'cheque', 'assurance', 'credit',
                  'total', 'logiciel', 'ecart', 'observation', 'saisiParId', 'saisiPar', 'saisiLe', 'modifiePar', 'modifieLe',
                  // sorties payées par la caissière avec l'argent de SA caisse : elles font partie de ce qu'elle a vendu
-                 'sortiesCaisse', 'logicielPar'],
+                 'sortiesCaisse', 'logicielPar',
+                 // si rempli : cette saisie est un CONTRÔLE de la caisse indiquée (recomptage), elle n'est pas comptée
+                 'controleDe'],
   Mouvements:   ['id', 'date', 'sens', 'categorie', 'fournisseurId', 'fournisseur', 'reference', 'libelle', 'montant', 'mode',
                  'saisiParId', 'saisiPar', 'saisiLe', 'modifiePar', 'modifieLe', 'compte', 'rapproche', 'rapprocheLe',
                  'session'], // pour une sortie de la caisse d'une caissière : caisse du matin ou du soir
@@ -147,6 +161,8 @@ var PH_PROFILS_DEPART = [
   ['Employé 8', 'employe'], ['Employé 9', 'employe'], ['Employé 10', 'employe']
 ];
 var PH_PIN_DEPART = '0000';
+// Message reconnu par la page : le téléphone n'est pas autorisé pour ce profil
+var PH_ERR_APPAREIL = '[APPAREIL] ';
 
 /* ------------------------------------------------------------------ */
 /* SHA-256 (pour ne jamais garder les codes en clair)                  */
@@ -231,7 +247,9 @@ function creerPharmacie(store, outils) {
   function peut(user, droit) { return droits(user).indexOf(droit) !== -1; }
   function exiger(user, droit) { if (!peut(user, droit)) erreur("Vous n'avez pas le droit de faire cela."); }
   function publicUser(u) {
-    return { id: u.id, nom: u.nom, role: u.role, roleNom: (PH_ROLES[u.role] || {}).nom || u.role, actif: oui(u.actif) };
+    return { id: u.id, nom: u.nom, role: u.role, roleNom: (PH_ROLES[u.role] || {}).nom || u.role, actif: oui(u.actif),
+      // nombre de chiffres du code actuel (un profil sensible passe à 6 chiffres)
+      chiffres: String(u.pinChiffres || '') === '6' ? 6 : 4, sensible: sensible(u) };
   }
   function session(jeton) {
     var j = txt(jeton, 100);
@@ -240,6 +258,10 @@ function creerPharmacie(store, outils) {
     if (!s || s.expire < outils.aujourdhui()) erreur('Session expirée. Reconnectez-vous.');
     var u = trouverUser(s.userId);
     if (!u || !oui(u.actif)) erreur('Session expirée. Reconnectez-vous.');
+    if (sensible(u) && (!s.appareil || !appareilsDe(u.id).some(function (a) { return a.cleHash === s.appareil; }))) {
+      store.suppr('Sessions', 'jeton', s.jeton);
+      erreur('Session expirée. Reconnectez-vous.');
+    }
     return u;
   }
 
@@ -267,32 +289,149 @@ function creerPharmacie(store, outils) {
     };
   };
 
-  api.connexion = function (userId, pin) {
+  /* ---------- Sécurité des profils sensibles ---------- */
+  // Gérante et caissière principale : code à 6 chiffres, téléphones autorisés, alertes.
+  function sensible(u) { return !!u && droits(u).indexOf('tresorerie') !== -1; }
+  function longueurCode(u) { return sensible(u) ? 6 : 4; }
+  function hashAppareil(cle) { return phSha256('appareil|' + cle); }
+  function appareilsDe(uid) { return store.lire('Appareils').filter(function (a) { return a.userId === uid; }); }
+  function alerter(u, type, details) {
+    store.ajouter('Alertes', { id: id('A'), userId: u.id, nom: u.nom, quand: outils.maintenant(), type: type, details: txt(details, 300), vuPar: '' });
+    journaliser(u, 'Sécurité : ' + type, details);
+  }
+  var BLOCAGES_MINUTES = [5, 60];   // 1er blocage 5 min, 2e 1 h, ensuite : bloqué jusqu'à ce que la gérante débloque
+  var BLOQUE_DEFINITIF = '9999-12-31 00:00';
+
+  api.connexion = function (userId, pin, appareil, codeAjout, nomAppareil) {
     var u = trouverUser(txt(userId, 40));
     if (!u || !oui(u.actif)) erreur('Profil introuvable.');
     var now = outils.maintenant();
-    if (u.bloqueJusqua && u.bloqueJusqua > now) erreur('Trop d\'essais. Réessayez après ' + u.bloqueJusqua.slice(11) + '.');
+    if (u.bloqueJusqua && u.bloqueJusqua > now) {
+      if (u.bloqueJusqua >= BLOQUE_DEFINITIF) erreur('Profil bloqué après trop de codes faux. ' + (u.role === 'admin' ? 'Débloquez-le depuis le Google Sheet (voir le mode d\'emploi).' : 'Demandez à la gérante de réinitialiser votre code.'));
+      erreur('Trop d\'essais. Réessayez après ' + u.bloqueJusqua.slice(11) + '.');
+    }
+    var sens = sensible(u), cle = txt(appareil, 80), appHash = cle ? hashAppareil(cle) : '';
+    var mesApp = sens ? appareilsDe(u.id) : [];
+    var connu = mesApp.filter(function (a) { return a.cleHash === appHash; })[0];
+    var ajout = false;
+    if (sens) {
+      if (!cle) erreur('Mettez à jour l\'application (fermez-la complètement puis rouvrez-la).');
+      if (mesApp.length && !connu) {
+        if (!codeAjout) {
+          alerter(u, 'Téléphone non autorisé', 'Tentative de connexion sur un téléphone inconnu (' + txt(nomAppareil, 60) + ').');
+          erreur(PH_ERR_APPAREIL + 'Ce téléphone n\'est pas autorisé pour ce profil.');
+        }
+        var codes = store.lire('CodesAjout').filter(function (c) { return c.userId === u.id && c.expire > now; });
+        if (!codes.some(function (c) { return c.codeHash === hashPin(u.id, 'ajout|' + txt(codeAjout, 12)); })) {
+          alerter(u, 'Code d\'ajout faux', 'Sur un téléphone inconnu (' + txt(nomAppareil, 60) + ').');
+          erreur(PH_ERR_APPAREIL + 'Code d\'ajout incorrect ou expiré.');
+        }
+        ajout = true;
+      }
+    }
     if (hashPin(u.id, txt(pin, 12)) !== u.pinHash) {
       var essais = Number(u.essais || 0) + 1;
-      var champs = { essais: essais };
+      if (sens) alerter(u, 'Code faux', 'Essai ' + essais + '/5' + (nomAppareil ? ' (' + txt(nomAppareil, 60) + ')' : ''));
       if (essais >= 5) {
-        var t = new Date(Date.now() + 5 * 60000);
-        champs = { essais: 0, bloqueJusqua: outils.maintenant(t) };
-        store.maj('Utilisateurs', 'id', u.id, champs);
-        erreur('Code incorrect 5 fois. Profil bloqué 5 minutes.');
+        var n = Number(u.blocages || 0);
+        var jusqua = n < BLOCAGES_MINUTES.length || u.role === 'admin'
+          ? outils.maintenant(new Date(Date.now() + BLOCAGES_MINUTES[Math.min(n, BLOCAGES_MINUTES.length - 1)] * 60000)) : BLOQUE_DEFINITIF;
+        store.maj('Utilisateurs', 'id', u.id, { essais: 0, bloqueJusqua: jusqua, blocages: n + 1 });
+        alerter(u, 'Profil bloqué', '5 codes faux de suite' + (jusqua === BLOQUE_DEFINITIF ? ' : bloqué jusqu\'au déblocage par la gérante.' : ' : bloqué jusqu\'à ' + jusqua.slice(11) + '.'));
+        if (jusqua === BLOQUE_DEFINITIF) erreur('Code incorrect 5 fois. Profil bloqué : demandez à la gérante de réinitialiser votre code.');
+        erreur('Code incorrect 5 fois. Profil bloqué ' + BLOCAGES_MINUTES[Math.min(n, BLOCAGES_MINUTES.length - 1)] + ' minutes.');
       }
-      store.maj('Utilisateurs', 'id', u.id, champs);
+      store.maj('Utilisateurs', 'id', u.id, { essais: essais });
       erreur('Code incorrect (' + essais + '/5).');
     }
-    store.maj('Utilisateurs', 'id', u.id, { essais: 0, bloqueJusqua: '' });
+    store.maj('Utilisateurs', 'id', u.id, { essais: 0, bloqueJusqua: '', blocages: 0 });
+    if (sens) {
+      if (!connu) {
+        store.ajouter('Appareils', { id: id('P'), userId: u.id, nom: txt(nomAppareil, 60) || 'Téléphone', cleHash: appHash,
+          ajouteLe: now, dernierUsage: now });
+        store.lire('CodesAjout').forEach(function (c) { if (c.userId === u.id) store.suppr('CodesAjout', 'codeHash', c.codeHash); });
+        alerter(u, ajout || mesApp.length ? 'Nouveau téléphone autorisé' : 'Premier téléphone autorisé', txt(nomAppareil, 60) || 'Téléphone');
+      } else store.maj('Appareils', 'id', connu.id, { dernierUsage: now });
+    }
     var jeton = outils.jeton() + outils.jeton();
     var aujourdhui = outils.aujourdhui();
     // ménage des sessions expirées
     store.lire('Sessions').forEach(function (s) { if (s.expire < aujourdhui) store.suppr('Sessions', 'jeton', s.jeton); });
-    store.ajouter('Sessions', { jeton: jeton, userId: u.id, expire: ajouterJours(aujourdhui, DUREE_SESSION_JOURS) });
-    journaliser(u, 'Connexion', '');
-    return { jeton: jeton, user: publicUser(u), pinAChanger: oui(u.pinAChanger) };
+    store.ajouter('Sessions', { jeton: jeton, userId: u.id, expire: ajouterJours(aujourdhui, DUREE_SESSION_JOURS), appareil: sens ? appHash : '' });
+    journaliser(u, 'Connexion', sens ? txt(nomAppareil, 60) : '');
+    // un profil sensible doit avoir un code à 6 chiffres
+    var court = sens && String(u.pinChiffres || '') !== '6';
+    return { jeton: jeton, user: publicUser(u), pinAChanger: oui(u.pinAChanger) || court, longueurCode: longueurCode(u) };
   };
+
+  /** Mes téléphones autorisés (profil sensible). */
+  api.mesAppareils = function (jeton, appareil) {
+    var u = session(jeton);
+    if (!sensible(u)) erreur("Vous n'avez pas le droit de faire cela.");
+    var h = appareil ? hashAppareil(txt(appareil, 80)) : '';
+    return appareilsDe(u.id).map(function (a) {
+      return { id: a.id, nom: a.nom, ajouteLe: a.ajouteLe, dernierUsage: a.dernierUsage, ceTelephone: a.cleHash === h };
+    });
+  };
+  /** Code à usage unique (15 minutes) pour autoriser un nouveau téléphone. */
+  api.codeAjoutAppareil = function (jeton) {
+    var u = session(jeton);
+    if (!sensible(u)) erreur("Vous n'avez pas le droit de faire cela.");
+    var code = '';
+    var hex = phSha256(outils.jeton() + outils.jeton());
+    for (var i = 0; i < 6; i++) code += String(parseInt(hex.substr(i * 4, 4), 16) % 10);
+    store.lire('CodesAjout').forEach(function (c) { if (c.userId === u.id) store.suppr('CodesAjout', 'codeHash', c.codeHash); });
+    var expire = outils.maintenant(new Date(Date.now() + 15 * 60000));
+    store.ajouter('CodesAjout', { userId: u.id, codeHash: hashPin(u.id, 'ajout|' + code), expire: expire });
+    journaliser(u, 'Code d\'ajout de téléphone créé', 'valable jusqu\'à ' + expire.slice(11));
+    return { code: code, expire: expire };
+  };
+  /** Retirer un téléphone : le sien, ou n'importe lequel pour la gérante. */
+  api.retirerAppareil = function (jeton, aid) {
+    var u = session(jeton);
+    var a = store.lire('Appareils').filter(function (x) { return x.id === aid; })[0];
+    if (!a) erreur('Téléphone introuvable.');
+    if (a.userId !== u.id && !peut(u, 'equipe')) erreur("Vous n'avez pas le droit de faire cela.");
+    store.suppr('Appareils', 'id', aid);
+    store.lire('Sessions').forEach(function (s) { if (s.appareil === a.cleHash && s.userId === a.userId) store.suppr('Sessions', 'jeton', s.jeton); });
+    var proprio = trouverUser(a.userId);
+    journaliser(u, 'Téléphone retiré', a.nom + (proprio ? ' (' + proprio.nom + ')' : ''));
+    return appareilsDe(u.id).length;
+  };
+  /** Gérante : voir / retirer tous les téléphones d'un profil (téléphone perdu, départ…). */
+  api.appareilsProfil = function (jeton, uid) {
+    var u = session(jeton);
+    exiger(u, 'equipe');
+    return appareilsDe(txt(uid, 40)).map(function (a) { return { id: a.id, nom: a.nom, ajouteLe: a.ajouteLe, dernierUsage: a.dernierUsage }; });
+  };
+
+  /** Alertes de sécurité pas encore vues : les siennes ; la gérante voit celles de tout le monde. */
+  function alertesPour(u) {
+    var tout = peut(u, 'equipe');
+    return store.lire('Alertes').filter(function (a) {
+      return (tout || a.userId === u.id) && String(a.vuPar || '').split(',').indexOf(u.id) === -1 &&
+        !(a.type === 'Premier téléphone autorisé' && a.userId === u.id);
+    }).sort(function (a, b) { return a.quand < b.quand ? 1 : -1; }).slice(0, 15);
+  }
+  api.alertesVues = function (jeton) {
+    var u = session(jeton);
+    alertesPour(u).forEach(function (a) {
+      store.maj('Alertes', 'id', a.id, { vuPar: (a.vuPar ? a.vuPar + ',' : '') + u.id });
+    });
+    return true;
+  };
+
+  /** Secours (lancé depuis l'éditeur Apps Script par le propriétaire du Google Sheet) : débloque la gérante. */
+  function secours() {
+    var n = 0;
+    utilisateurs().forEach(function (u) {
+      if (u.role !== 'admin') return;
+      appareilsDe(u.id).forEach(function (a) { store.suppr('Appareils', 'id', a.id); n++; });
+      store.maj('Utilisateurs', 'id', u.id, { essais: 0, bloqueJusqua: '', blocages: 0 });
+    });
+    journaliser(null, 'Secours gérante', n + ' téléphone(s) retiré(s), profil débloqué');
+    return 'Profil gérante débloqué, ' + n + ' téléphone(s) retiré(s). Le prochain téléphone qui se connecte avec le bon code sera autorisé.';
+  }
 
   api.deconnexion = function (jeton) {
     try { store.suppr('Sessions', 'jeton', txt(jeton, 100)); } catch (e) {}
@@ -302,10 +441,11 @@ function creerPharmacie(store, outils) {
   api.changerPin = function (jeton, ancien, nouveau) {
     var u = session(jeton);
     if (hashPin(u.id, txt(ancien, 12)) !== u.pinHash) erreur('Ancien code incorrect.');
-    var n = txt(nouveau, 12);
-    if (!/^\d{4}$/.test(n)) erreur('Le nouveau code doit faire 4 chiffres.');
-    if (n === PH_PIN_DEPART || /^(\d)\1+$/.test(n) || '0123456789'.indexOf(n) !== -1) erreur('Code trop facile. Choisissez-en un autre.');
-    store.maj('Utilisateurs', 'id', u.id, { pinHash: hashPin(u.id, n), pinAChanger: 'non' });
+    var n = txt(nouveau, 12), L = longueurCode(u);
+    if (!new RegExp('^\\d{' + L + '}$').test(n)) erreur('Le nouveau code doit faire ' + L + ' chiffres.');
+    if (n === PH_PIN_DEPART || /^(\d)\1+$/.test(n) || '01234567890'.indexOf(n) !== -1 || '09876543210'.indexOf(n) !== -1 ||
+      (L === 6 && n.slice(0, 3) === n.slice(3))) erreur('Code trop facile. Choisissez-en un autre.');
+    store.maj('Utilisateurs', 'id', u.id, { pinHash: hashPin(u.id, n), pinAChanger: 'non', pinChiffres: String(L) });
     journaliser(u, 'Changement de code', '');
     return true;
   };
@@ -313,6 +453,7 @@ function creerPharmacie(store, outils) {
   /* ---------- Chargement de l'application (selon le rôle) ---------- */
   api.charger = function (jeton) {
     var u = session(jeton);
+    miseANiveau();
     var aujourdhui = outils.aujourdhui();
     var equipe = utilisateurs().filter(function (x) { return oui(x.actif); }).map(publicUser);
     var demandes = store.lire('Demandes');
@@ -322,6 +463,9 @@ function creerPharmacie(store, outils) {
       nomPharmacie: parametre('nomPharmacie', 'Pharmacie Jireh'),
       user: publicUser(u),
       pinAChanger: oui(u.pinAChanger),
+      codeTropCourt: sensible(u) && String(u.pinChiffres || '') !== '6',
+      longueurCode: longueurCode(u),
+      alertes: alertesPour(u),
       droits: droits(u),
       listes: {
         sessions: PH_SESSIONS_CAISSE, encaissements: PH_ENCAISSEMENTS, sorties: PH_CATEGORIES_SORTIE,
@@ -350,6 +494,14 @@ function creerPharmacie(store, outils) {
     if (!peut(u, 'recettes') && !peut(u, 'journee')) erreur("Vous n'avez pas le droit de faire cela.");
     var recettes = store.lire('Recettes').filter(function (r) { return r.date === d; });
     var voitTout = peut(u, 'journee');
+    recettes.forEach(function (r) {
+      if (r.controleDe) return;
+      var c = recettes.filter(function (x) { return x.controleDe === r.id; });
+      r.controles = c.map(function (x) { return x.id; });
+      r.ticketsAnnules = store.lire('Mouvements').filter(function (m) { return m.date === d && phPourMemoire(m) && seanceSortie(m) === r.session; })
+        .reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
+      r.anomalies = anomalies(r, c);
+    });
     var res = {
       date: d,
       recettes: recettes.map(function (r) {
@@ -363,7 +515,8 @@ function creerPharmacie(store, outils) {
       res.recettes = res.recettes.map(function (r) {
         return r.saisiParId === u.id ? r : { id: r.id, date: r.date, session: r.session, saisiPar: r.saisiPar, masque: true };
       });
-      res.sortiesCaisse = store.lire('Mouvements').filter(function (m) { return m.date === d && m.saisiParId === u.id && estSortieCaisse(m); });
+      res.sortiesCaisse = store.lire('Mouvements').filter(function (m) { return m.date === d && estSortieCaisse(m); })
+        .map(function (m) { m.session = seanceSortie(m); return m; });
       return res;
     }
     var mouvements = store.lire('Mouvements').filter(function (m) { return m.date === d; }).map(function (m) {
@@ -372,8 +525,9 @@ function creerPharmacie(store, outils) {
       return m;
     });
     res.mouvements = mouvements;
-    res.sortiesCaisse = mouvements.filter(estSortieCaisse);
+    res.sortiesCaisse = mouvements.filter(estSortieCaisse).map(function (m) { var x = Object.assign({}, m); x.session = seanceSortie(m); return x; });
     res.totaux = totaux(recettes, mouvements);
+    res.anomalies = comptees(recettes).reduce(function (a, r) { return a + (r.anomalies.length ? 1 : 0); }, 0);
     return res;
   };
 
@@ -386,6 +540,7 @@ function creerPharmacie(store, outils) {
   function totaux(recettes, mouvements) {
     var t = { recettes: 0, parMode: {}, parSession: {}, ecart: 0, entrees: 0, sorties: 0, charges: 0,
       especesRecettes: 0, especesEntrees: 0, especesSorties: 0 };
+    recettes = comptees(recettes);
     PH_ENCAISSEMENTS.forEach(function (e) { t.parMode[e.cle] = 0; });
     recettes.forEach(function (r) {
       t.recettes += Number(r.total || 0);
@@ -400,6 +555,7 @@ function creerPharmacie(store, outils) {
     var nonCharges = PH_CATEGORIES_SORTIE.filter(function (c) { return c.charge === false; }).map(function (c) { return c.nom; });
     (mouvements || []).forEach(function (m) {
       var v = Number(m.montant || 0);
+      if (phPourMemoire(m)) return;
       if (m.sens === 'Entrée') { t.entrees += v; if (m.mode === 'Espèces') t.especesEntrees += v; }
       else {
         t.sorties += v;
@@ -412,6 +568,13 @@ function creerPharmacie(store, outils) {
   }
 
   /* ---------- Recettes (caisse du matin / du soir) ---------- */
+  // Une seule caisse est COMPTÉE par séance (date + matin/soir) : celle de la caissière.
+  // Les autres saisies de la même séance (la caissière principale qui recompte, un doublon…)
+  // sont des CONTRÔLES : gardés et comparés (anomalies signalées), jamais comptés dans les recettes.
+  function estControle(r) { return !!r.controleDe; }
+  function comptees(recettes) { return recettes.filter(function (r) { return !estControle(r); }); }
+  function vide(v) { return v === '' || v == null; }
+
   api.enregistrerRecette = function (jeton, r) {
     var u = session(jeton);
     exiger(u, 'recettes');
@@ -425,75 +588,127 @@ function creerPharmacie(store, outils) {
     var ligne = { date: d, session: s, observation: txt(r.observation, 500) };
     var base = 0;
     PH_ENCAISSEMENTS.forEach(function (e) { ligne[e.cle] = montant(r[e.cle], e.nom); base += ligne[e.cle]; });
+    if (base + totalSortiesSeance(d, s) <= 0) erreur('Saisissez au moins un montant.');
     var ex = null;
     if (r.id) {
       ex = store.lire('Recettes').filter(function (x) { return x.id === r.id; })[0];
       if (!ex) erreur('Caisse introuvable.');
       if (!modifiable(u, ex, aujourdhui)) erreur('Cette caisse ne peut plus être modifiée. Demandez au gérant.');
     }
-    var proprietaire = ex ? ex.saisiParId : u.id;
-    ligne.sortiesCaisse = totalSortiesCaisse(d, s, proprietaire);
-    var total = base + ligne.sortiesCaisse;
-    if (total <= 0) erreur('Saisissez au moins un montant.');
-    ligne.total = total;
     // le chiffre du logiciel est saisi par la caissière principale (ou la gérante), pas par la caissière
     if (peut(u, 'tresorerie')) {
-      ligne.logiciel = r.logiciel === '' || r.logiciel == null ? '' : montant(r.logiciel, 'logiciel');
+      ligne.logiciel = vide(r.logiciel) ? '' : montant(r.logiciel, 'logiciel');
       if (!ex || String(ex.logiciel) !== String(ligne.logiciel)) ligne.logicielPar = ligne.logiciel === '' ? '' : u.nom;
-    } else {
-      ligne.logiciel = ex ? ex.logiciel : '';
     }
-    ligne.ecart = ligne.logiciel === '' || ligne.logiciel == null ? '' : total - Number(ligne.logiciel);
-
+    var rid;
     if (ex) {
       ligne.modifiePar = u.nom; ligne.modifieLe = outils.maintenant();
       store.maj('Recettes', 'id', ex.id, ligne);
-      if (ex.date !== d || ex.session !== s) recalculerCaisses(ex.date, ex.session, ex.saisiParId);
-      journaliser(u, 'Caisse modifiée', ex.date + ' ' + ex.session + ' : ' + ex.total + ' → ' + total);
-      return { id: ex.id };
+      rid = ex.id;
+    } else {
+      rid = ligne.id = id('R');
+      if (!('logiciel' in ligne)) ligne.logiciel = '';
+      ligne.saisiParId = u.id; ligne.saisiPar = u.nom; ligne.saisiLe = outils.maintenant();
+      ligne.modifiePar = ''; ligne.modifieLe = ''; ligne.controleDe = '';
+      store.ajouter('Recettes', ligne);
     }
-    ligne.id = id('R');
-    ligne.saisiParId = u.id; ligne.saisiPar = u.nom; ligne.saisiLe = outils.maintenant();
-    ligne.modifiePar = ''; ligne.modifieLe = '';
-    store.ajouter('Recettes', ligne);
-    journaliser(u, 'Caisse saisie', d + ' ' + s + ' : ' + total + (ligne.sortiesCaisse ? ' (dont sorties ' + ligne.sortiesCaisse + ')' : ''));
-    return { id: ligne.id };
+    reorganiserSeance(d, s);
+    if (ex && (ex.date !== d || ex.session !== s)) reorganiserSeance(ex.date, ex.session);
+    var fin = store.lire('Recettes').filter(function (x) { return x.id === rid; })[0];
+    journaliser(u, ex ? 'Caisse modifiée' : (fin.controleDe ? 'Caisse recomptée (contrôle)' : 'Caisse saisie'),
+      d + ' ' + s + ' : ' + (ex ? ex.total + ' → ' : '') + fin.total + (Number(fin.sortiesCaisse) ? ' (dont sorties ' + fin.sortiesCaisse + ')' : ''));
+    return { id: rid, controle: !!fin.controleDe };
   };
 
-  /** Le chiffre du logiciel, saisi après coup par la caissière principale (ou la gérante) sur la caisse d'une caissière. */
+  /** Le chiffre du logiciel, saisi après coup par la caissière principale (ou la gérante) sur la caisse de la séance. */
   api.chiffreLogiciel = function (jeton, rid, valeur) {
     var u = session(jeton);
     exiger(u, 'tresorerie');
     var ex = store.lire('Recettes').filter(function (x) { return x.id === rid; })[0];
     if (!ex) erreur('Caisse introuvable.');
-    var lg = valeur === '' || valeur == null ? '' : montant(valeur, 'logiciel');
-    var ecart = lg === '' ? '' : Number(ex.total || 0) - lg;
-    store.maj('Recettes', 'id', ex.id, { logiciel: lg, ecart: ecart, logicielPar: lg === '' ? '' : u.nom });
-    journaliser(u, 'Chiffre du logiciel', ex.date + ' ' + ex.session + ' (' + ex.saisiPar + ') : ' + (lg === '' ? 'effacé' : lg + ', écart ' + ecart));
-    return { logiciel: lg, ecart: ecart };
+    if (ex.controleDe) ex = store.lire('Recettes').filter(function (x) { return x.id === ex.controleDe; })[0] || ex;
+    var lg = vide(valeur) ? '' : montant(valeur, 'logiciel');
+    store.maj('Recettes', 'id', ex.id, { logiciel: lg, logicielPar: lg === '' ? '' : u.nom });
+    reorganiserSeance(ex.date, ex.session);
+    var fin = store.lire('Recettes').filter(function (x) { return x.id === ex.id; })[0];
+    journaliser(u, 'Chiffre du logiciel', ex.date + ' ' + ex.session + ' (' + ex.saisiPar + ') : ' + (lg === '' ? 'effacé' : lg + ', écart ' + fin.ecart));
+    return { logiciel: lg, ecart: fin.ecart };
   };
 
-  /* Sorties payées par une caissière avec l'argent de sa caisse (matin ou soir) */
-  function estSortieCaisse(m) { return m.sens !== 'Entrée' && compteMouvement(m) === 'caisse' && !!m.session; }
-  function totalSortiesCaisse(d, s, uid) {
+  /* Sorties payées avec l'argent de la caisse (tiroir) : elles font partie de la caisse de la séance */
+  function seanceSortie(m) {
+    if (m.session) return m.session;
+    // anciennes sorties (avant la version 1.3) : on se fie à l'heure de saisie
+    var h = Number(String(m.saisiLe || '').slice(11, 13));
+    return isNaN(h) || h < 17 ? 'Matin' : 'Soir';
+  }
+  function estSortieCaisse(m) { return m.sens !== 'Entrée' && compteMouvement(m) === 'caisse' && !phPourMemoire(m); }
+  function totalSortiesSeance(d, s) {
     return store.lire('Mouvements').filter(function (m) {
-      return m.date === d && m.session === s && m.saisiParId === uid && estSortieCaisse(m);
+      return m.date === d && estSortieCaisse(m) && seanceSortie(m) === s;
     }).reduce(function (a, m) { return a + Number(m.montant || 0); }, 0);
   }
-  /** Remet à jour le total (et l'écart) des caisses touchées quand une sortie de caisse change. */
-  function recalculerCaisses(d, s, uid) {
-    if (!d || !s || !uid) return;
-    var deja = false;
-    store.lire('Recettes').forEach(function (r) {
-      if (r.date !== d || r.session !== s || r.saisiParId !== uid) return;
-      var so = deja ? 0 : totalSortiesCaisse(d, s, uid); // si deux caisses pour la même séance : sorties comptées une fois
-      deja = true;
+  function estControleur(uid, roles) {
+    var ro = PH_ROLES[roles[uid]];
+    return !!ro && ro.droits.indexOf('tresorerie') !== -1;
+  }
+  /**
+   * Remet en ordre une séance : choisit la caisse comptée (celle d'une caissière, la plus ancienne),
+   * marque les autres comme contrôles, ajoute les sorties de la séance, reporte le chiffre du logiciel
+   * et recalcule les totaux et les écarts.
+   */
+  function reorganiserSeance(d, s) {
+    if (!d || !s) return;
+    var lignes = store.lire('Recettes').filter(function (r) { return r.date === d && r.session === s; });
+    if (!lignes.length) return;
+    var roles = {};
+    utilisateurs().forEach(function (x) { roles[x.id] = x.role; });
+    lignes.sort(function (a, b) {
+      var ca = estControleur(a.saisiParId, roles) ? 1 : 0, cb = estControleur(b.saisiParId, roles) ? 1 : 0;
+      if (ca !== cb) return ca - cb;
+      return a.saisiLe < b.saisiLe ? -1 : a.saisiLe > b.saisiLe ? 1 : 0;
+    });
+    var p = lignes[0], so = totalSortiesSeance(d, s);
+    var lg = p.logiciel, lgPar = p.logicielPar;
+    if (vide(lg)) lignes.slice(1).forEach(function (c) { if (!vide(c.logiciel)) { lg = c.logiciel; lgPar = c.logicielPar || c.saisiPar; } });
+    lignes.forEach(function (r, i) {
       var base = 0;
       PH_ENCAISSEMENTS.forEach(function (e) { base += Number(r[e.cle] || 0); });
-      var total = base + so;
-      store.maj('Recettes', 'id', r.id, { sortiesCaisse: so, total: total,
-        ecart: r.logiciel === '' || r.logiciel == null ? '' : total - Number(r.logiciel) });
+      var total = base + so, l = i === 0 ? lg : r.logiciel;
+      var ch = { controleDe: i === 0 ? '' : p.id, sortiesCaisse: so, total: total, ecart: vide(l) ? '' : total - Number(l) };
+      if (i === 0) { ch.logiciel = vide(lg) ? '' : lg; ch.logicielPar = vide(lg) ? '' : (lgPar || ''); }
+      var change = Object.keys(ch).some(function (k) { return String(r[k] == null ? '' : r[k]) !== String(ch[k]); });
+      if (change) store.maj('Recettes', 'id', r.id, ch);
     });
+  }
+  /** Compare chaque contrôle à la caisse comptée : liste des montants différents. */
+  function anomalies(p, controles) {
+    var res = [];
+    controles.forEach(function (c) {
+      PH_ENCAISSEMENTS.forEach(function (e) {
+        var a = Number(p[e.cle] || 0), b = Number(c[e.cle] || 0);
+        if (a !== b) res.push({ nom: e.nom, caisse: a, controle: b, par: c.saisiPar });
+      });
+    });
+    return res;
+  }
+  /** Mise à niveau 1.4 : rattache les anciennes sorties et transforme les doublons en contrôles (une seule fois). */
+  function miseANiveau() {
+    if (parametre('miseANiveau', '') === PH_VERSION) return;
+    store.lire('Mouvements').forEach(function (m) {
+      if (m.sens !== 'Entrée' && /ticket.*annul|^\s*T\.?A\.?\s*$/i.test(m.libelle || '') && !phPourMemoire(m))
+        store.maj('Mouvements', 'id', m.id, { categorie: 'Tickets à annuler' });
+      else if (m.sens !== 'Entrée' && m.categorie === 'Autre sortie' && /retour.*avoir|avoir.*client/i.test(m.libelle || ''))
+        store.maj('Mouvements', 'id', m.id, { categorie: 'Retour avoir client' });
+    });
+    var vu = {};
+    store.lire('Recettes').forEach(function (r) {
+      var k = r.date + '|' + r.session;
+      if (!vu[k]) { vu[k] = true; reorganiserSeance(r.date, r.session); }
+    });
+    if (store.lire('Parametres').some(function (x) { return x.cle === 'miseANiveau'; })) store.maj('Parametres', 'cle', 'miseANiveau', { valeur: PH_VERSION });
+    else store.ajouter('Parametres', { cle: 'miseANiveau', valeur: PH_VERSION });
+    journaliser(null, 'Mise à niveau ' + PH_VERSION, 'doublons de caisse transformés en contrôles, sorties rattachées aux caisses, tickets à annuler mis pour mémoire');
   }
 
   api.supprimerRecette = function (jeton, rid) {
@@ -502,7 +717,8 @@ function creerPharmacie(store, outils) {
     if (!ex) erreur('Caisse introuvable.');
     if (!supprimable(u, ex, outils.aujourdhui())) erreur("Vous n'avez pas le droit de supprimer cette caisse.");
     store.suppr('Recettes', 'id', rid);
-    journaliser(u, 'Caisse supprimée', ex.date + ' ' + ex.session + ' (' + ex.saisiPar + ') : ' + ex.total);
+    reorganiserSeance(ex.date, ex.session);
+    journaliser(u, ex.controleDe ? 'Contrôle de caisse supprimé' : 'Caisse supprimée', ex.date + ' ' + ex.session + ' (' + ex.saisiPar + ') : ' + ex.total);
     return true;
   };
 
@@ -546,8 +762,8 @@ function creerPharmacie(store, outils) {
       if (oui(ex.rapproche) && (ex.montant !== ligne.montant || ex.compte !== ligne.compte)) erreur('Cette opération est déjà pointée sur le relevé bancaire : dépointez-la d\'abord.');
       ligne.modifiePar = u.nom; ligne.modifieLe = outils.maintenant();
       store.maj('Mouvements', 'id', ex.id, ligne);
-      recalculerCaisses(ex.date, ex.session, ex.saisiParId);
-      recalculerCaisses(ligne.date, ligne.session, ex.saisiParId);
+      reorganiserSeance(ex.date, seanceSortie(ex));
+      reorganiserSeance(ligne.date, ligne.session || seanceSortie(ex));
       journaliser(u, sens + ' modifiée', ex.date + ' ' + ex.categorie + ' : ' + ex.montant + ' → ' + ligne.montant);
       return { id: ex.id };
     }
@@ -555,7 +771,7 @@ function creerPharmacie(store, outils) {
     ligne.saisiParId = u.id; ligne.saisiPar = u.nom; ligne.saisiLe = outils.maintenant();
     ligne.modifiePar = ''; ligne.modifieLe = ''; ligne.rapproche = ''; ligne.rapprocheLe = '';
     store.ajouter('Mouvements', ligne);
-    recalculerCaisses(ligne.date, ligne.session, u.id);
+    reorganiserSeance(ligne.date, ligne.session);
     journaliser(u, sens + ' saisie', d + ' ' + cat.nom + (ligne.fournisseur ? ' / ' + ligne.fournisseur : '') + ' : ' + ligne.montant);
     return { id: ligne.id };
   };
@@ -569,7 +785,7 @@ function creerPharmacie(store, outils) {
     if (!supprimable(u, ex, outils.aujourdhui())) erreur("Vous n'avez pas le droit de supprimer cette opération.");
     if (oui(ex.rapproche)) erreur('Cette opération est pointée sur le relevé bancaire : dépointez-la d\'abord.');
     store.suppr('Mouvements', 'id', mid);
-    recalculerCaisses(ex.date, ex.session, ex.saisiParId);
+    reorganiserSeance(ex.date, seanceSortie(ex));
     journaliser(u, ex.sens + ' supprimée', ex.date + ' ' + ex.categorie + (ex.fournisseur ? ' / ' + ex.fournisseur : '') + ' : ' + ex.montant);
     return true;
   };
@@ -752,12 +968,12 @@ function creerPharmacie(store, outils) {
       if (departs[cle] && d < departs[cle].date) return;
       s[cle] += v;
     }
-    store.lire('Recettes').forEach(function (r) {
+    comptees(store.lire('Recettes')).forEach(function (r) {
       PH_ENCAISSEMENTS.forEach(function (e) { if (e.compte) ajouter(e.compte, r.date, Number(r[e.cle] || 0)); });
       ajouter('caisse', r.date, Number(r.sortiesCaisse || 0));
     });
     store.lire('Mouvements').forEach(function (m) {
-      ajouter(compteMouvement(m), m.date, (m.sens === 'Entrée' ? 1 : -1) * Number(m.montant || 0));
+      if (!phPourMemoire(m)) ajouter(compteMouvement(m), m.date, (m.sens === 'Entrée' ? 1 : -1) * Number(m.montant || 0));
     });
     transfertsValides().forEach(function (t) {
       ajouter(t.de, t.date, -(Number(t.montant || 0) + Number(t.frais || 0)));
@@ -910,7 +1126,7 @@ function creerPharmacie(store, outils) {
         libelle: (x.fournisseur || x.categorie) + (x.libelle ? ' — ' + x.libelle : ''), reference: x.reference, mode: x.mode,
         rapproche: oui(x.rapproche), rapprocheLe: x.rapprocheLe, par: x.saisiPar });
     });
-    store.lire('Recettes').forEach(function (r) {
+    comptees(store.lire('Recettes')).forEach(function (r) {
       if (Number(r.cheque) > 0 && apresDepart(r.date)) ops.push({ type: 'R', id: r.id, date: r.date, montant: Number(r.cheque),
         libelle: 'Chèques clients — caisse du ' + r.session.toLowerCase(), reference: '', mode: 'Chèque', rapproche: true, par: r.saisiPar });
     });
@@ -963,7 +1179,7 @@ function creerPharmacie(store, outils) {
     exiger(u, 'bilan');
     var m = txt(mois, 7);
     if (!/^\d{4}-\d{2}$/.test(m)) erreur('Mois invalide.');
-    var recettes = store.lire('Recettes').filter(function (r) { return r.date.slice(0, 7) === m; });
+    var recettes = comptees(store.lire('Recettes')).filter(function (r) { return r.date.slice(0, 7) === m; });
     var mouvements = store.lire('Mouvements').filter(function (x) { return x.date.slice(0, 7) === m; });
     transfertsValides().filter(function (t) { return t.date.slice(0, 7) === m && Number(t.frais) > 0; }).forEach(function (t) {
       mouvements.push({ id: t.id, date: t.date, sens: 'Sortie', categorie: PH_CATEGORIE_FRAIS, montant: Number(t.frais),
@@ -980,6 +1196,7 @@ function creerPharmacie(store, outils) {
     mouvements.forEach(function (x) {
       var j = jour(x.date), v = Number(x.montant || 0);
       if (x.sens === 'Entrée') { j.entrees += v; return; }
+      if (phPourMemoire(x)) return;
       j.sorties += v;
       parCategorie[x.categorie] = (parCategorie[x.categorie] || 0) + v;
       if (x.fournisseur) parFournisseur[x.fournisseur] = (parFournisseur[x.fournisseur] || 0) + v;
@@ -1002,7 +1219,7 @@ function creerPharmacie(store, outils) {
     var u = session(jeton);
     exiger(u, 'equipe');
     return utilisateurs().map(function (x) {
-      var p = publicUser(x); p.pinAChanger = oui(x.pinAChanger); return p;
+      var p = publicUser(x); p.pinAChanger = oui(x.pinAChanger); p.bloque = !!x.bloqueJusqua && x.bloqueJusqua > outils.maintenant(); return p;
     });
   };
   api.enregistrerUtilisateur = function (jeton, x) {
@@ -1034,7 +1251,7 @@ function creerPharmacie(store, outils) {
     exiger(u, 'equipe');
     var x = trouverUser(uid);
     if (!x) erreur('Profil introuvable.');
-    store.maj('Utilisateurs', 'id', x.id, { pinHash: hashPin(x.id, PH_PIN_DEPART), pinAChanger: 'oui', essais: 0, bloqueJusqua: '' });
+    store.maj('Utilisateurs', 'id', x.id, { pinHash: hashPin(x.id, PH_PIN_DEPART), pinAChanger: 'oui', essais: 0, bloqueJusqua: '', blocages: 0, pinChiffres: '' });
     store.lire('Sessions').forEach(function (s) { if (s.userId === x.id) store.suppr('Sessions', 'jeton', s.jeton); });
     journaliser(u, 'Code réinitialisé', x.nom);
     return PH_PIN_DEPART;
@@ -1056,13 +1273,24 @@ function creerPharmacie(store, outils) {
     return store.lire('Journal').slice(-300).reverse();
   };
 
-  return { api: api, installer: installer };
+  return { api: api, installer: installer, secours: secours };
 }
 
 // Liste des fonctions que la page a le droit d'appeler
-var PH_FONCTIONS = ['profils', 'connexion', 'deconnexion', 'changerPin', 'charger', 'journee', 'enregistrerRecette', 'chiffreLogiciel',
+var PH_FONCTIONS = ['mesAppareils', 'codeAjoutAppareil', 'retirerAppareil', 'appareilsProfil', 'alertesVues', 'profils', 'connexion', 'deconnexion', 'changerPin', 'charger', 'journee', 'enregistrerRecette', 'chiffreLogiciel',
   'supprimerRecette', 'enregistrerMouvement', 'supprimerMouvement', 'enregistrerFournisseur', 'importerFournisseurs',
   'nouvelleDemande', 'repondreRemplacement', 'traiterDemande', 'annulerDemande', 'historiqueDemandes', 'bilan',
   'equipe', 'enregistrerUtilisateur', 'reinitialiserPin', 'renommerPharmacie', 'journal',
   'tresorerie', 'nouveauTransfert', 'confirmerTransfert', 'annulerTransfert', 'controlerSolde', 'definirSoldeDepart',
   'banque', 'pointer', 'enregistrerReleve'];
+
+/**
+ * SECOURS — à lancer depuis l'éditeur Apps Script (choisir « secoursGerante » puis « Exécuter »)
+ * si la gérante a perdu tous ses téléphones ou si son profil est bloqué.
+ * Seul le propriétaire du Google Sheet peut le faire.
+ */
+function secoursGerante() {
+  var r = creerPharmacie(magasin, outils).secours();
+  if (typeof Logger !== 'undefined') Logger.log(r);
+  return r;
+}

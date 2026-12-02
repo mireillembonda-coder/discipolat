@@ -26,7 +26,23 @@ Le gérant les renomme dans **Plus › Équipe et accès** (et peut en ajouter).
 - Code de départ : **0000**. À la première connexion, l'application oblige à choisir un code personnel.
 - **Le gérant doit se connecter en premier** pour choisir son propre code.
 - Code oublié : le gérant le remet à 0000 (Plus › Équipe › le profil › Réinitialiser).
-- 5 codes faux de suite : le profil est bloqué 5 minutes.
+- 5 codes faux de suite : profil bloqué **5 minutes** ; encore 5 : **1 heure** ; encore 5 : **bloqué** jusqu'à ce que
+  la gérante réinitialise le code (Plus › Équipe › le profil). La gérante elle-même n'est jamais bloquée plus d'1 heure.
+
+### Profils protégés : gérante et caissière principale
+
+- **Code à 6 chiffres** (demandé automatiquement à la prochaine connexion).
+- **Téléphones autorisés** : le profil ne s'ouvre que sur ses téléphones, même avec le bon code.
+  - Le premier téléphone qui se connecte avec le bon code est autorisé automatiquement.
+  - Ajouter un téléphone : sur un téléphone déjà autorisé, **Plus › Mes téléphones › Ajouter un téléphone** → un code
+    à 6 chiffres valable 15 minutes, à taper sur le nouveau téléphone après le code personnel.
+  - Téléphone perdu : le retirer dans Plus › Mes téléphones (la gérante peut aussi retirer ceux d'Antoinette dans Équipe).
+  - Effacer les données du navigateur ou réinstaller l'application = le téléphone n'est plus reconnu (il faut un code d'ajout).
+    Conseil : autorisez **deux** appareils (votre téléphone et un ordinateur, par exemple).
+- **Alertes** sur l'accueil : code faux, téléphone non autorisé, profil bloqué, nouveau téléphone. La gérante voit celles de tout le monde.
+- **Secours** (la gérante a perdu tous ses téléphones ou est bloquée) : dans le Google Sheet, Extensions › Apps Script,
+  choisir la fonction **secoursGerante** en haut, puis **Exécuter**. Le profil gérante est débloqué et ses téléphones retirés ;
+  le prochain téléphone qui se connecte avec le bon code est autorisé.
 - Les codes ne sont jamais enregistrés en clair.
 
 ## Règles de saisie
@@ -38,6 +54,16 @@ Le gérant les renomme dans **Plus › Équipe et accès** (et peut en ajouter).
   Les sorties faites chez la caissière principale (« L'argent sort de : Caissière principale ») ne touchent pas la caisse des caissières.
 - **Chiffre du logiciel / ticket Z** : saisi par la **caissière principale** (ou la gérante), bouton « Saisir le chiffre du logiciel »
   sur la caisse. La caissière ne le voit pas dans son formulaire. Le manque ou l'excédent est calculé tout seul.
+- **Une seule caisse comptée par séance** (jour + matin/soir) : celle de la caissière. Si la caissière principale
+  (ou quelqu'un d'autre) saisit aussi la caisse de cette séance, c'est un **contrôle** (recomptage) : il est gardé,
+  comparé montant par montant (⚠ anomalie signalée sur la caisse et sur l'accueil s'il y a une différence),
+  mais **jamais compté dans les recettes**. Un chiffre du logiciel saisi dans un contrôle est reporté sur la caisse.
+- **Tickets à annuler** : catégorie « pour mémoire ». Ils sont déjà retirés du chiffre du logiciel et ne sont pas de
+  l'argent qui sort : ils n'entrent dans aucun calcul (ni la caisse, ni les sorties, ni les comptes).
+  Les **retours avoir client** sont de vraies sorties : ils s'ajoutent à la caisse comme les autres.
+- Les sorties « depuis la Caisse » comptent dans la caisse de la séance (matin ou soir), quelle que soit la personne qui les saisit.
+- Version 1.4 : au premier chargement, l'application range l'historique (les doublons déjà saisis deviennent des
+  contrôles, les anciennes sorties de caisse sont rattachées à la séance d'après l'heure de saisie : avant 17 h = matin).
 - Une caissière peut corriger ou supprimer **sa propre** saisie **le jour même**. Après, seul le gérant peut.
 - On ne peut pas saisir une date future, ni (sauf le gérant) une date de plus de 2 jours.
 - **Sorties** : catégorie, fournisseur (les 2 principaux en tête de liste), montant, mode de paiement, N° de facture / BL.
